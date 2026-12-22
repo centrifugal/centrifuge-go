@@ -459,14 +459,22 @@ func (s *Subscription) unsubscribe(code uint32, reason string, sendUnsubscribe b
 // OnUnsubscribed handler, then sends its subscribe after it, instead of before
 // it, which the server rejects with 105 (already subscribed). When the
 // unsubscribe fails the client reconnects, so the server doesn't keep a
-// subscription the client left. Lock must be held outside.
+// subscription the client left. That only concerns the connection the command
+// was sent on: the error can be handled when a newer one is already up. Lock
+// must be held outside.
 func (s *Subscription) sendUnsubscribeLocked() {
 	if !s.centrifuge.connected.Load() {
 		return
 	}
-	s.centrifuge.sendUnsubscribe(s.Channel, func(_ UnsubscribeResult, err error) {
+	s.centrifuge.transportMu.RLock()
+	t := s.centrifuge.transport
+	s.centrifuge.transportMu.RUnlock()
+	if t == nil {
+		return
+	}
+	s.centrifuge.sendUnsubscribe(t, s.Channel, func(_ UnsubscribeResult, err error) {
 		if err != nil {
-			go s.centrifuge.handleDisconnect(&disconnect{Code: connectingUnsubscribeError, Reason: "unsubscribe error", Reconnect: true})
+			go s.centrifuge.handleTransportDisconnect(t, &disconnect{Code: connectingUnsubscribeError, Reason: "unsubscribe error", Reconnect: true})
 		}
 	})
 }
