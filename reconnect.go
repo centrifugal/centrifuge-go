@@ -35,7 +35,7 @@ func (r *backoffReconnect) timeBeforeNextAttempt(attempt int) time.Duration {
 // If minDelay or maxDelay is zero, it uses the default values.
 func newBackoffReconnect(minDelay, maxDelay time.Duration) reconnectStrategy {
 	if minDelay == 0 {
-		minDelay = 200 * time.Millisecond
+		minDelay = 100 * time.Millisecond
 	}
 	if maxDelay == 0 {
 		maxDelay = 20 * time.Second
