@@ -53,7 +53,7 @@ type Config struct {
 	MaxServerPingDelay time.Duration
 	// MinReconnectDelay is the minimum delay between reconnection attempts.
 	// This delay is jittered.
-	// Zero value means 200 * time.Millisecond.
+	// Zero value means 100 * time.Millisecond.
 	MinReconnectDelay time.Duration
 	// MaxReconnectDelay is the maximum delay between reconnection attempts.
 	// Zero value means 20 * time.Second.
