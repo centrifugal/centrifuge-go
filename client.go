@@ -2443,7 +2443,7 @@ func (c *Client) sendPresenceStats(channel string, fn func(PresenceStatsResult, 
 
 type UnsubscribeResult struct{}
 
-func (c *Client) sendUnsubscribe(channel string, fn func(UnsubscribeResult, error)) {
+func (c *Client) sendUnsubscribe(t transport, channel string, fn func(UnsubscribeResult, error)) {
 	params := &protocol.UnsubscribeRequest{
 		Channel: channel,
 	}
@@ -2453,7 +2453,7 @@ func (c *Client) sendUnsubscribe(channel string, fn func(UnsubscribeResult, erro
 	}
 	cmd.Unsubscribe = params
 
-	err := c.sendAsync(cmd, func(r *protocol.Reply, err error) {
+	err := c.sendAsyncOn(t, cmd, func(r *protocol.Reply, err error) {
 		if err != nil {
 			fn(UnsubscribeResult{}, err)
 			return

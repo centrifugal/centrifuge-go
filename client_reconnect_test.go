@@ -1280,3 +1280,64 @@ func TestEventsFollowStateOrderWhenHandlerRestartsDuringTeardown(t *testing.T) {
 		t.Fatalf("events %v, want %v", events, want)
 	}
 }
+
+func TestStaleUnsubscribeErrorDoesNotDisconnectNewerConnection(t *testing.T) {
+	s := NewFakeServer(t)
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	s.OnCommand = func(cmd *protocol.Command) *protocol.Reply {
+		if cmd.Unsubscribe != nil {
+			<-release // Leave the unsubscribe without a reply.
+		}
+		return nil
+	}
+	client := NewProtobufClient(s.URL(), Config{})
+	closeOnCleanup(t, client)
+	connected := make(chan struct{}, 2)
+	client.OnConnected(func(ConnectedEvent) { connected <- struct{}{} })
+	connecting := make(chan ConnectingEvent, 4)
+	client.OnConnecting(func(e ConnectingEvent) { connecting <- e })
+	sub, err := client.NewSubscription("test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	subscribed := make(chan struct{}, 1)
+	sub.OnSubscribed(func(SubscribedEvent) { subscribed <- struct{}{} })
+	_ = client.Connect()
+	_ = sub.Subscribe()
+	waitCh(t, connected, "connected")
+	waitCh(t, connecting, "connecting")
+	waitCh(t, subscribed, "subscribed")
+	_ = sub.Unsubscribe()
+
+	// Disconnect fails the pending unsubscribe in a new goroutine. Here that
+	// goroutine runs only after the client is connected again.
+	proceed, handled := make(chan struct{}), make(chan struct{})
+	client.requestsMu.Lock()
+	if len(client.requests) != 1 {
+		client.requestsMu.Unlock()
+		t.Fatal("the unsubscribe is not pending")
+	}
+	for id, req := range client.requests {
+		cb := req.cb
+		req.cb = func(reply *protocol.Reply, err error) {
+			<-proceed
+			cb(reply, err)
+			close(handled)
+		}
+		client.requests[id] = req
+	}
+	client.requestsMu.Unlock()
+	_ = client.Disconnect()
+	_ = client.Connect()
+	waitCh(t, connected, "connected again")
+	waitCh(t, connecting, "connecting again")
+	close(proceed)
+	waitCh(t, handled, "the unsubscribe error to be handled")
+
+	select {
+	case e := <-connecting:
+		t.Fatalf("the unsubscribe of the old connection ended the new one: %d %s", e.Code, e.Reason)
+	case <-time.After(100 * time.Millisecond):
+	}
+}
