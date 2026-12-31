@@ -1117,7 +1117,14 @@ func (c *Client) handlePush(t transport, push *protocol.Push) {
 	} else {
 		c.mu.RLock()
 		sub, ok = c.subs[channel]
+		_, serverSide := c.serverSubs[channel]
 		c.mu.RUnlock()
+		// The server allows one subscription per channel. While a server-side one
+		// has it, pushes belong to that one, unless the client-side one is
+		// subscribed: the application may only keep an object for the channel.
+		if ok && (serverSide || push.Subscribe != nil) && sub.State() != SubStateSubscribed {
+			ok = false
+		}
 	}
 	switch {
 	case push.Message != nil:
