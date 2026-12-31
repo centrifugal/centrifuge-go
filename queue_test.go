@@ -108,6 +108,7 @@ func TestCbQueue_InDispatch(t *testing.T) {
 	assertTrue(t, <-inCallback, "inDispatch must be true inside a callback")
 	assertTrue(t, !q.inDispatch(), "inDispatch must be false outside callbacks")
 	q.close()
+	q.waitClose()
 }
 
 func TestCbQueue_Close(t *testing.T) {
@@ -121,6 +122,7 @@ func TestCbQueue_Close(t *testing.T) {
 	})
 
 	q.close()
+	q.waitClose()
 
 	// Ensure the closeCh channel is closed.
 	select {
@@ -137,6 +139,7 @@ func TestCbQueue_IgnorePushAfterClose(t *testing.T) {
 	q := newTestQueue()
 	go q.dispatch()
 	q.close()
+	q.waitClose()
 
 	var executed bool
 	q.push(func(d time.Duration) {
@@ -217,6 +220,7 @@ func TestCbQueue_DrainBeforeClose(t *testing.T) {
 	}
 
 	q.close()
+	q.waitClose()
 
 	if got := count.Load(); got != n {
 		t.Fatalf("expected %d callbacks executed before close, got %d", n, got)
@@ -265,6 +269,7 @@ func TestCbQueue_ConcurrentPushers(t *testing.T) {
 	}
 	wg.Wait()
 	q.close()
+	q.waitClose()
 
 	if got := count.Load(); got != goroutines*perGoroutine {
 		t.Fatalf("expected %d callbacks, got %d", goroutines*perGoroutine, got)
@@ -286,6 +291,7 @@ func TestCbQueue_SignalNotLostUnderRapidPush(t *testing.T) {
 		})
 	}
 	q.close()
+	q.waitClose()
 
 	if got := count.Load(); got != n {
 		t.Fatalf("expected %d callbacks, got %d", n, got)
@@ -315,6 +321,7 @@ func TestCbQueue_CallbacksRunSerially(t *testing.T) {
 		})
 	}
 	q.close()
+	q.waitClose()
 
 	mu.Lock()
 	defer mu.Unlock()

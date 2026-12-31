@@ -1875,6 +1875,94 @@ func TestLateServerUnsubscribeKeepsRetryDelay(t *testing.T) {
 	}
 }
 
+// A handler may wait for the goroutine that calls Close.
+func TestCloseDoesNotWaitForHandler(t *testing.T) {
+	s := NewFakeServer(t)
+	client := connectFakeClient(t, s, Config{})
+	started, closed := make(chan struct{}, 1), make(chan struct{})
+	client.OnMessage(func(MessageEvent) {
+		started <- struct{}{}
+		<-closed
+	})
+	disconnected := make(chan DisconnectedEvent, 1)
+	client.OnDisconnected(func(e DisconnectedEvent) { disconnected <- e })
+	s.SendPush(&protocol.Push{Message: &protocol.Message{Data: []byte("1")}})
+	waitCh(t, started, "message")
+	if !returnsWithin(2*time.Second, client.Close) {
+		close(closed)
+		t.Fatal("Close waited for the handler")
+	}
+	close(closed)
+	waitCh(t, disconnected, "disconnected")
+}
+
+// What still waits in the queue when Close is called isn't delivered, and nothing
+// comes after the disconnected event.
+func TestCloseDropsQueuedMessages(t *testing.T) {
+	for _, what := range []string{"publication", "join", "leave", "server publication", "message"} {
+		t.Run(what, func(t *testing.T) {
+			s := NewFakeServer(t)
+			s.ConnectResult = &protocol.ConnectResult{
+				Client: "fake-client",
+				Subs:   map[string]*protocol.SubscribeResult{"server-side": {}},
+			}
+			client := NewProtobufClient(s.URL(), Config{})
+			t.Cleanup(client.Close)
+			events := make(chan string, 16)
+			sub, err := client.NewSubscription("news")
+			if err != nil {
+				t.Fatal(err)
+			}
+			subscribed := make(chan struct{}, 1)
+			sub.OnSubscribed(func(SubscribedEvent) { subscribed <- struct{}{} })
+			sub.OnPublication(func(PublicationEvent) { events <- "publication" })
+			sub.OnJoin(func(JoinEvent) { events <- "join" })
+			sub.OnLeave(func(LeaveEvent) { events <- "leave" })
+			client.OnPublication(func(ServerPublicationEvent) { events <- "server publication" })
+			client.OnMessage(func(MessageEvent) { events <- "message" })
+			client.OnDisconnected(func(DisconnectedEvent) { events <- "disconnected" })
+			_ = sub.Subscribe()
+			_ = client.Connect()
+			waitCh(t, subscribed, "subscribed")
+
+			// A handler runs, and the push waits behind it.
+			started, release := make(chan struct{}), make(chan struct{})
+			client.queueEvent(func() {
+				close(started)
+				<-release
+			})
+			waitCh(t, started, "handler")
+			info := &protocol.ClientInfo{Client: "c"}
+			s.SendPush(map[string]*protocol.Push{
+				"publication":        {Channel: "news", Pub: &protocol.Publication{Data: []byte("1")}},
+				"join":               {Channel: "news", Join: &protocol.Join{Info: info}},
+				"leave":              {Channel: "news", Leave: &protocol.Leave{Info: info}},
+				"server publication": {Channel: "server-side", Pub: &protocol.Publication{Data: []byte("1")}},
+				"message":            {Message: &protocol.Message{Data: []byte("1")}},
+			}[what])
+			waitCondition(t, "the push to be queued", func() bool {
+				client.eventQueue.mu.Lock()
+				defer client.eventQueue.mu.Unlock()
+				return client.eventQueue.head != nil
+			})
+			if !returnsWithin(2*time.Second, client.Close) {
+				close(release)
+				t.Fatal("Close waited for the handler")
+			}
+			close(release)
+			client.eventQueue.waitClose()
+			close(events)
+			var got []string
+			for e := range events {
+				got = append(got, e)
+			}
+			if len(got) != 1 || got[0] != "disconnected" {
+				t.Fatalf("got %v, expected only disconnected", got)
+			}
+		})
+	}
+}
+
 func TestCloseFromEventHandler(t *testing.T) {
 	s := NewFakeServer(t)
 	client := NewProtobufClient(s.URL(), Config{})
@@ -1897,12 +1985,14 @@ func TestCloseFromEventHandler(t *testing.T) {
 func TestCloseWithQueuedHandlerCallingClient(t *testing.T) {
 	s := NewFakeServer(t)
 	client := NewProtobufClient(s.URL(), Config{})
+	handled := make(chan struct{})
 	connectedCh := make(chan struct{}, 1)
 	client.OnConnected(func(ConnectedEvent) { connectedCh <- struct{}{} })
 	client.OnDisconnected(func(DisconnectedEvent) {
-		// Runs while Close waits for the queued handlers.
+		// Runs after the client is closed.
 		time.Sleep(10 * time.Millisecond)
 		_ = client.State()
+		close(handled)
 	})
 	_ = client.Connect()
 	waitCh(t, connectedCh, "connected")
@@ -1910,6 +2000,7 @@ func TestCloseWithQueuedHandlerCallingClient(t *testing.T) {
 	if !returnsWithin(2*time.Second, client.Close) {
 		t.Fatal("Close() blocked while a queued OnDisconnected handler called client.State()")
 	}
+	waitCh(t, handled, "the OnDisconnected handler")
 }
 
 // failingWriteTransport fails every write after running beforeFail, a hook to
@@ -2370,10 +2461,14 @@ func TestCloseUnsubscribesThenReportsDisconnect(t *testing.T) {
 
 	closing.Store(true)
 	client.Close()
-	close(events)
 	var got []string
-	for event := range events {
-		got = append(got, event)
+	for len(got) == 0 || got[len(got)-1] != "client disconnected" {
+		got = append(got, waitCh(t, events, "event of Close"))
+	}
+	// Nothing comes after the disconnect.
+	client.eventQueue.waitClose()
+	if len(events) > 0 {
+		t.Fatalf("events of Close: %s after %v", <-events, got)
 	}
 	// Close unsubscribes, then reports the disconnect, without moving the
 	// subscriptions through subscribing.

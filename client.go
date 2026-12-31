@@ -298,6 +298,11 @@ func (c *Client) Disconnect() error {
 
 // Close closes Client and cleanups resources. Client is unusable after this. Use this
 // method if you don't need client anymore, otherwise look at Client.Disconnect.
+//
+// Close doesn't wait for event handlers. One may still run when it returns, and the
+// events of the close itself come after it. Messages and errors not delivered yet are
+// dropped. DisconnectedEvent is the last event: wait for it if you need all handlers to
+// be done. It doesn't come if the client was disconnected already.
 func (c *Client) Close() {
 	if c.isClosed() {
 		return
@@ -927,24 +932,14 @@ func (c *Client) moveToClosed() {
 		}
 	}
 
-	c.mu.RLock()
-	disconnectedCh := c.disconnectedCh
-	queue := c.cbQueue
-	c.mu.RUnlock()
-	inHandler := queue != nil && queue.inDispatch()
-	// At this point connection close was issued, so we wait until the reader goroutine
-	// finishes its work, after that it's safe to close the callback queue. Not when
-	// Close is called from an event handler: the reader may wait for that handler.
-	if disconnectedCh != nil && !inHandler {
-		<-disconnectedCh
-	}
-
 	c.mu.Lock()
+	queue := c.cbQueue
 	c.disconnectedCh = nil
 	c.cbQueue = nil
 	c.mu.Unlock()
-	// Handlers still in the queue run before close returns (unless called from one
-	// of them). The lock isn't held meanwhile: they may call client methods.
+	// Handlers still in the queue run after this, the queue ends with the last of
+	// them. Close doesn't wait for them: a handler may wait for the goroutine that
+	// calls Close.
 	if queue != nil {
 		queue.close()
 	}
@@ -1113,7 +1108,7 @@ func (c *Client) runHandlerSync(fn func()) {
 	waitCh := make(chan struct{})
 	if !queue.push(func(delay time.Duration) {
 		defer close(waitCh)
-		fn()
+		c.runUnlessClosed(fn)
 	}) {
 		// The queue is closed and won't run fn.
 		return
@@ -1131,7 +1126,7 @@ func (c *Client) runHandlerSyncReentrant(fn func()) {
 	queue := c.cbQueue
 	c.mu.RUnlock()
 	if queue != nil && queue.inDispatch() {
-		c.runHandlerAsync(fn)
+		c.runHandlerAsync(func() { c.runUnlessClosed(fn) })
 		return
 	}
 	c.runHandlerSync(fn)
@@ -1147,6 +1142,20 @@ func (c *Client) runHandlerAsync(fn func()) {
 	queue.push(func(delay time.Duration) {
 		fn()
 	})
+}
+
+// runUnlessClosed drops what waited in the queue when the client was closed: after
+// Close only the state changes that led to it are reported.
+func (c *Client) runUnlessClosed(fn func()) {
+	if !c.isClosed() {
+		fn()
+	}
+}
+
+// queueData is queueEvent for an event that isn't a state change, such as a
+// publication: it's dropped when the client is closed before it ran.
+func (c *Client) queueData(fn func()) chan struct{} {
+	return c.queueEvent(func() { c.runUnlessClosed(fn) })
 }
 
 // queueEvent queues fn, which reports a state change to the application, and
@@ -1366,7 +1375,7 @@ func (c *Client) handleServerPublication(channel string, pub *protocol.Publicati
 	var done chan struct{}
 	if c.events != nil && c.events.onServerPublication != nil {
 		handler := c.events.onServerPublication
-		done = c.queueEvent(func() {
+		done = c.queueData(func() {
 			handler(ServerPublicationEvent{Channel: channel, Publication: pubFromProto(pub)})
 		})
 	}
@@ -1384,7 +1393,7 @@ func (c *Client) handleServerJoin(channel string, join *protocol.Join) {
 	var done chan struct{}
 	if c.events != nil && c.events.onServerJoin != nil {
 		handler := c.events.onServerJoin
-		done = c.queueEvent(func() {
+		done = c.queueData(func() {
 			handler(ServerJoinEvent{Channel: channel, ClientInfo: infoFromProto(join.Info)})
 		})
 	}
@@ -1402,7 +1411,7 @@ func (c *Client) handleServerLeave(channel string, leave *protocol.Leave) {
 	var done chan struct{}
 	if c.events != nil && c.events.onServerLeave != nil {
 		handler := c.events.onServerLeave
-		done = c.queueEvent(func() {
+		done = c.queueData(func() {
 			handler(ServerLeaveEvent{Channel: channel, ClientInfo: infoFromProto(leave.Info)})
 		})
 	}

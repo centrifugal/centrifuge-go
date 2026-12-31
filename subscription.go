@@ -983,7 +983,7 @@ func (s *Subscription) handlePublication(pub *protocol.Publication) {
 	var done chan struct{}
 	if s.events != nil && s.events.onPublication != nil {
 		handler := s.events.onPublication
-		done = s.centrifuge.queueEvent(func() {
+		done = s.centrifuge.queueData(func() {
 			handler(publicationEvent)
 		})
 	}
@@ -1000,7 +1000,7 @@ func (s *Subscription) handleJoin(info *protocol.ClientInfo) {
 	var done chan struct{}
 	if s.events != nil && s.events.onJoin != nil {
 		handler := s.events.onJoin
-		done = s.centrifuge.queueEvent(func() {
+		done = s.centrifuge.queueData(func() {
 			handler(JoinEvent{ClientInfo: infoFromProto(info)})
 		})
 	}
@@ -1017,7 +1017,7 @@ func (s *Subscription) handleLeave(info *protocol.ClientInfo) {
 	var done chan struct{}
 	if s.events != nil && s.events.onLeave != nil {
 		handler := s.events.onLeave
-		done = s.centrifuge.queueEvent(func() {
+		done = s.centrifuge.queueData(func() {
 			handler(LeaveEvent{ClientInfo: infoFromProto(info)})
 		})
 	}
