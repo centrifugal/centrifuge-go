@@ -35,9 +35,14 @@ type Config struct {
 	// transport that reaches the server is used for reconnects too, until
 	// Client.Disconnect: the next Client.Connect starts from the main endpoint
 	// again. ConnectedEvent.Transport tells which one is in use.
+	//
+	// With fallbacks Client.Connect returns at once, without an error, and
+	// failures are only reported to the handler set with Client.OnError.
 	Fallbacks []TransportEndpoint
 	// EmulationEndpoint is the URL that HTTP streaming sends commands to. By
-	// default, it's /emulation on the host of the HTTP streaming endpoint.
+	// default, it's /emulation on the host of the HTTP streaming endpoint. Set it
+	// if the server has another path for it, for example behind a proxy that adds
+	// a prefix.
 	EmulationEndpoint string
 	// Token for a connection authentication.
 	Token string
@@ -73,10 +78,11 @@ type Config struct {
 	// commands of HTTP streaming must complete within it too.
 	// Zero value means 5 * time.Second.
 	ReadTimeout time.Duration
-	// WriteTimeout is Websocket write timeout.
+	// WriteTimeout is Websocket write timeout. HTTP streaming doesn't use it.
 	// Zero value means 1 * time.Second.
 	WriteTimeout time.Duration
-	// HandshakeTimeout specifies the duration for the handshake to complete.
+	// HandshakeTimeout specifies the duration for the handshake to complete. In
+	// HTTP streaming, it limits the dial and the TLS handshake, each.
 	// Zero value means 1 * time.Second.
 	HandshakeTimeout time.Duration
 	// MaxServerPingDelay used to set maximum delay of ping from server.
@@ -95,7 +101,7 @@ type Config struct {
 	// EnableCompression specifies if the client should attempt to negotiate
 	// per message compression (RFC 7692). Setting this value to true does not
 	// guarantee that compression will be supported. Currently, only "no context
-	// takeover" modes are supported.
+	// takeover" modes are supported. Only for WebSocket.
 	EnableCompression bool
 	// LogLevel to use, by default no logs will be exposed by centrifuge-go. Most of the
 	// time available protocol callbacks cover all necessary information about client-server

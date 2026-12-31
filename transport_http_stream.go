@@ -27,6 +27,10 @@ import (
 // one by one must not be refused because they were sent together.
 const maxEmulationBatch = 30 * 1024
 
+// drainTimeout is how long the stream is still read for a disconnect code after
+// commands could not be sent.
+const drainTimeout = 100 * time.Millisecond
+
 // httpStreamConfig configures HTTP streaming transport.
 type httpStreamConfig struct {
 	Proxy          func(*http.Request) (*url.URL, error)
@@ -62,6 +66,9 @@ type httpStreamTransport struct {
 	openCh chan struct{}
 	// wakeCh tells the sender about new commands in the queue.
 	wakeCh chan struct{}
+	// failedCh is closed when commands could not be sent. Replies aren't passed
+	// to Read after that.
+	failedCh chan struct{}
 
 	// reached is set when a message of the protocol came from the server.
 	reached atomic.Bool
@@ -91,6 +98,7 @@ func newHTTPStreamTransport(endpoint, emulationEndpoint string, protocolType pro
 		cancel:            cancel,
 		openCh:            make(chan struct{}),
 		wakeCh:            make(chan struct{}, 1),
+		failedCh:          make(chan struct{}),
 		conns:             make(map[*httpStreamConn]struct{}),
 	}
 	proxy := config.Proxy
@@ -270,9 +278,10 @@ func transportClosed(err error) *disconnect {
 
 // statusDisconnect tells how a response with a status that isn't 2xx ends the
 // connection.
-func statusDisconnect(status int) *disconnect {
-	err := fmt.Errorf("unexpected HTTP status code: %d", status)
-	if status == http.StatusRequestEntityTooLarge {
+func statusDisconnect(resp *http.Response) *disconnect {
+	// Like the errors of http.Client. The URL tells which of the endpoints it was.
+	err := &url.Error{Op: "Post", URL: resp.Request.URL.Redacted(), Err: fmt.Errorf("unexpected HTTP status code: %d", resp.StatusCode)}
+	if resp.StatusCode == http.StatusRequestEntityTooLarge {
 		// It would be too large again after a reconnect.
 		return &disconnect{Code: disconnectMessageSizeLimit, Reason: "message size limit exceeded", Reconnect: false, Err: err}
 	}
@@ -288,7 +297,7 @@ func (t *httpStreamTransport) stream(connect []byte) *disconnect {
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return statusDisconnect(resp.StatusCode)
+		return statusDisconnect(resp)
 	}
 	close(t.openCh)
 
@@ -349,7 +358,8 @@ func (t *httpStreamTransport) handleMessage(data []byte) *disconnect {
 		if err != nil {
 			return badData("decode error", fmt.Errorf("decode error: %w", err))
 		}
-		if t.reached.Load() {
+		connecting := !t.reached.Load()
+		if !connecting {
 			if reply.Id > 0 || reply.Push == nil {
 				t.confirmed.Store(true)
 			}
@@ -362,11 +372,22 @@ func (t *httpStreamTransport) handleMessage(data []byte) *disconnect {
 		if reply.Push != nil && reply.Push.Disconnect != nil {
 			// What the close code is over WebSocket, also before the reply to
 			// connect.
-			d := reply.Push.Disconnect
-			return &disconnect{Code: d.Code, Reason: d.Reason, Reconnect: reconnectAfter(d.Code)}
+			push := reply.Push.Disconnect
+			d := &disconnect{Code: push.Code, Reason: push.Reason, Reconnect: reconnectAfter(push.Code)}
+			if connecting && d.Reconnect {
+				// No event tells about it: the client is connecting already.
+				d.Err = fmt.Errorf("disconnected by the server before the reply to connect: code %d, reason %q", d.Code, d.Reason)
+			}
+			return d
+		}
+		select {
+		case <-t.failedCh:
+			continue
+		default:
 		}
 		select {
 		case t.replyCh <- reply:
+		case <-t.failedCh:
 		case <-t.ctx.Done():
 			return nil
 		}
@@ -396,6 +417,14 @@ func (t *httpStreamTransport) sendCommands(session, node string) {
 			}
 		}
 		if d := t.sendBatch(session, node, batch); d != nil {
+			// The server refuses commands of a connection that it has just ended,
+			// and the code in the stream tells whether to reconnect. Event handlers
+			// may be far behind it, so nothing before it is delivered anymore.
+			close(t.failedCh)
+			select {
+			case <-time.After(drainTimeout):
+			case <-t.ctx.Done():
+			}
 			t.closeWith(d)
 			return
 		}
@@ -442,13 +471,13 @@ func (t *httpStreamTransport) encodeEmulationRequest(session, node string, batch
 func (t *httpStreamTransport) sendBatch(session, node string, batch []byte) *disconnect {
 	body, err := t.encodeEmulationRequest(session, node, batch)
 	if err != nil {
-		return transportClosed(nil)
+		return transportClosed(err)
 	}
 	ctx, cancel := context.WithTimeout(t.ctx, t.config.RequestTimeout)
 	defer cancel()
 	resp, err := t.post(ctx, t.emulationEndpoint, body)
 	if err != nil {
-		return transportClosed(nil)
+		return transportClosed(err)
 	}
 	// Read to its end, so that the connection can be used again.
 	_, _ = io.CopyN(io.Discard, resp.Body, 64*1024)
@@ -461,7 +490,5 @@ func (t *httpStreamTransport) sendBatch(session, node string, batch []byte) *dis
 		// requests.
 		return nil
 	}
-	d := statusDisconnect(resp.StatusCode)
-	d.Err = nil
-	return d
+	return statusDisconnect(resp)
 }

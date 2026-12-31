@@ -985,3 +985,230 @@ func (c *countedConn) Close() error {
 	c.once.Do(func() { c.open.Add(-1) })
 	return c.Conn.Close()
 }
+
+// With fallbacks a failure of one transport is no failure of Connect, which
+// doesn't wait for the server at all.
+func TestConnectWithFallbacksDoesNotWait(t *testing.T) {
+	s := newFakeStreamServer(t)
+	release := make(chan struct{})
+	s.onWebsocket = func(w http.ResponseWriter, r *http.Request) bool {
+		select {
+		case <-release:
+		case <-time.After(2 * time.Second):
+		}
+		return refuse(w, r)
+	}
+	client, events := streamClient(t, false, s.wsURL(), Config{
+		HandshakeTimeout: 10 * time.Second,
+		Fallbacks:        []TransportEndpoint{{TransportHTTPStream, s.streamURL()}},
+	})
+	// Also without waiting for event handlers, which may need the caller's lock.
+	handler := make(chan struct{})
+	client.OnConnecting(func(ConnectingEvent) { <-handler })
+	result := make(chan error, 1)
+	go func() { result <- client.Connect() }()
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		close(handler)
+		t.Fatal("Connect waits")
+	}
+	if state := client.State(); state != StateConnecting {
+		t.Fatalf("unexpected state %s", state)
+	}
+	close(handler)
+	close(release)
+	if e := waitCh(t, events.connected, "connected"); e.Transport != TransportHTTPStream {
+		t.Fatalf("unexpected transport %q", e.Transport)
+	}
+	if len(events.errors) != 1 {
+		t.Fatalf("%d errors reported, expected the one of WebSocket", len(events.errors))
+	}
+	client.Close()
+	if err := client.Connect(); !errors.Is(err, ErrClientClosed) {
+		t.Fatalf("unexpected error %v", err)
+	}
+}
+
+// A Disconnect right after Connect, which connects in the background, wins.
+func TestDisconnectAfterConnectWithFallbacks(t *testing.T) {
+	s := newFakeStreamServer(t)
+	client, events := streamClient(t, false, s.wsURL(), Config{Fallbacks: []TransportEndpoint{{TransportHTTPStream, s.streamURL()}}})
+	for range 50 {
+		_ = client.Connect()
+		_ = client.Disconnect()
+		waitCh(t, events.disconnected, "disconnected")
+	}
+	time.Sleep(50 * time.Millisecond)
+	if state := client.State(); state != StateDisconnected {
+		t.Fatalf("unexpected state %s", state)
+	}
+	_ = client.Connect()
+	waitCh(t, events.connecting, "connecting")
+	for client.State() != StateConnected {
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestHTTPStreamUndeliveredCommandReported(t *testing.T) {
+	s := newFakeStreamServer(t)
+	tooLarge := func(w http.ResponseWriter, _ *http.Request, _ []*protocol.Command) bool {
+		w.WriteHeader(http.StatusRequestEntityTooLarge)
+		return true
+	}
+	for _, tt := range []struct {
+		name, endpoint, want string
+		onEmulation          func(http.ResponseWriter, *http.Request, []*protocol.Command) bool
+		stops                bool
+	}{
+		{name: "wrong_path", endpoint: s.URL + "/wrong", want: "404"},
+		{name: "wrong_host", endpoint: "http://127.0.0.1:1/emulation", want: "refused"},
+		{name: "too_large", endpoint: s.URL + "/emulation", want: "413", onEmulation: tooLarge, stops: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s.onEmulation = tt.onEmulation
+			client, events := streamClient(t, false, s.streamURL(), Config{EmulationEndpoint: tt.endpoint, MinReconnectDelay: time.Minute, MaxReconnectDelay: time.Minute})
+			// The error comes before the event of the state it leads to.
+			var order []string
+			done := make(chan struct{})
+			client.OnError(func(e ErrorEvent) {
+				var transportErr TransportError
+				if !errors.As(e.Error, &transportErr) || !strings.Contains(e.Error.Error(), tt.want) || !strings.Contains(e.Error.Error(), tt.endpoint) {
+					t.Errorf("unexpected error %v", e.Error)
+				}
+				order = append(order, "error")
+			})
+			client.OnConnecting(func(e ConnectingEvent) {
+				if e.Code != connectingConnectCalled {
+					order = append(order, "connecting")
+					close(done)
+				}
+			})
+			client.OnDisconnected(func(DisconnectedEvent) {
+				if tt.stops {
+					order = append(order, "disconnected")
+					close(done)
+				}
+			})
+			_ = client.Connect()
+			waitCh(t, events.connected, "connected")
+			_ = client.Send(context.Background(), []byte("x"))
+			waitCh(t, done, "end of the connection")
+			want := "[error connecting]"
+			if tt.stops {
+				want = "[error disconnected]"
+			}
+			if fmt.Sprint(order) != want {
+				t.Fatalf("got %v, expected %s", order, want)
+			}
+		})
+	}
+}
+
+// The server ended the connection, so it also refuses a command. Whether to
+// reconnect is in the stream, which a busy handler holds up.
+func TestHTTPStreamStopWhenCommandRefused(t *testing.T) {
+	for name, busy := range map[string]time.Duration{"handler_busy": 300 * time.Millisecond, "stop_comes_later": 0} {
+		t.Run(name, func(t *testing.T) {
+			s := newFakeStreamServer(t)
+			message := &protocol.Reply{Push: &protocol.Push{Message: &protocol.Message{Data: []byte("m")}}}
+			stop := &protocol.Reply{Push: &protocol.Push{Disconnect: &protocol.Disconnect{Code: 3500, Reason: "stop"}}}
+			s.onEmulation = func(w http.ResponseWriter, _ *http.Request, _ []*protocol.Command) bool {
+				w.WriteHeader(http.StatusNotFound)
+				if busy == 0 {
+					time.AfterFunc(20*time.Millisecond, func() { s.send(encodeReplies(false, stop)) })
+				}
+				return true
+			}
+			client, events := streamClient(t, false, s.streamURL(), Config{MinReconnectDelay: time.Minute, MaxReconnectDelay: time.Minute})
+			started := make(chan struct{}, 2)
+			client.OnMessage(func(MessageEvent) {
+				started <- struct{}{}
+				time.Sleep(busy)
+			})
+			_ = client.Connect()
+			waitCh(t, events.connected, "connected")
+			waitCh(t, events.connecting, "connecting")
+			if busy > 0 {
+				s.send(encodeReplies(false, message, message, stop))
+				waitCh(t, started, "message")
+			}
+			_ = client.Send(context.Background(), []byte("x"))
+			select {
+			case e := <-events.disconnected:
+				if e.Code != 3500 {
+					t.Fatalf("unexpected event %+v", e)
+				}
+			case e := <-events.connecting:
+				t.Fatalf("reconnects instead of stopping: %+v", e)
+			case <-time.After(5 * time.Second):
+				t.Fatal("timeout waiting for disconnected")
+			}
+		})
+	}
+}
+
+// Handlers that lag behind the messages don't keep a connection whose commands
+// fail.
+func TestHTTPStreamRefusedCommandWithBacklog(t *testing.T) {
+	s := newFakeStreamServer(t)
+	s.onEmulation = func(w http.ResponseWriter, _ *http.Request, _ []*protocol.Command) bool {
+		w.WriteHeader(http.StatusNotFound)
+		return true
+	}
+	client, events := streamClient(t, false, s.streamURL(), Config{MinReconnectDelay: time.Minute, MaxReconnectDelay: time.Minute})
+	client.OnMessage(func(MessageEvent) { time.Sleep(50 * time.Millisecond) })
+	_ = client.Connect()
+	waitCh(t, events.connected, "connected")
+	waitCh(t, events.connecting, "connecting")
+	for range 200 { // 10 seconds of work
+		s.send(encodeReplies(false, &protocol.Reply{Push: &protocol.Push{Message: &protocol.Message{Data: []byte("m")}}}))
+	}
+	start := time.Now()
+	if _, err := client.RPC(context.Background(), "m", nil); !errors.Is(err, ErrClientDisconnected) {
+		t.Fatalf("unexpected error %v", err)
+	}
+	waitCh(t, events.connecting, "reconnect")
+	if passed := time.Since(start); passed > 3*time.Second {
+		t.Fatalf("the connection ended after %s", passed)
+	}
+}
+
+// A handler that calls Connect may wait for the connection, so connecting can't
+// wait for the handler.
+func TestConnectWithFallbacksInHandler(t *testing.T) {
+	s := newFakeStreamServer(t)
+	client, events := streamClient(t, false, s.streamURL(), Config{Fallbacks: []TransportEndpoint{{TransportWebsocket, s.wsURL()}}})
+	result := make(chan error, 1)
+	client.OnDisconnected(func(DisconnectedEvent) {
+		_ = client.Connect()
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		result <- client.Send(ctx, []byte("x"))
+	})
+	_ = client.Connect()
+	waitCh(t, events.connected, "connected")
+	_ = client.Disconnect()
+	if err := waitCh(t, result, "Send in the handler"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestHTTPStreamDisconnectWhileConnectingReported(t *testing.T) {
+	s := newFakeStreamServer(t)
+	s.onStream = func(w http.ResponseWriter, _ *http.Request) bool {
+		_, _ = w.Write(encodeReplies(false, &protocol.Reply{Push: &protocol.Push{Disconnect: &protocol.Disconnect{Code: 3001, Reason: "shutdown"}}}))
+		return true
+	}
+	client, events := streamClient(t, false, s.streamURL(), Config{MinReconnectDelay: time.Minute, MaxReconnectDelay: time.Minute})
+	_ = client.Connect()
+	if err := waitCh(t, events.errors, "error"); !strings.Contains(err.Error(), "3001") || !strings.Contains(err.Error(), "shutdown") {
+		t.Fatalf("unexpected error %v", err)
+	}
+	if state := client.State(); state != StateConnecting {
+		t.Fatalf("unexpected state %s", state)
+	}
+}

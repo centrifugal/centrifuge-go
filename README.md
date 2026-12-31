@@ -24,13 +24,17 @@ client := centrifuge.NewJsonClient("wss://example.com/connection/websocket", cen
 
 The client tries the main endpoint first, then the fallbacks in order. It keeps the first transport that reaches the server, until you call `Disconnect`. `ConnectedEvent.Transport` tells which one is in use.
 
+With fallbacks, `Connect` doesn't wait: it returns `nil` at once and the client connects in the background. Failed attempts are reported to `OnError`. Without fallbacks, `Connect` returns the error of the first attempt, as before.
+
+The next transport is tried when a connection can't be opened. A WebSocket connection that opens but then stays silent doesn't count: the client keeps trying WebSocket.
+
 An `https://` (or `http://`) endpoint means HTTP streaming, so it can also be the main one, with or without a WebSocket fallback:
 
 ```go
 client := centrifuge.NewJsonClient("https://example.com/connection/http_stream", centrifuge.Config{})
 ```
 
-[HTTP streaming](https://centrifugal.dev/docs/transports/http_stream) must be enabled in the server. Messages from the server come in the response to one long request. Commands go in separate requests to the emulation endpoint, one request after another, so they keep their order. It's `/emulation` on the same host by default, set `Config.EmulationEndpoint` if yours is different.
+[HTTP streaming](https://centrifugal.dev/docs/transports/http_stream) must be enabled in the server. Messages from the server come in the response to one long request. Commands go in separate requests to the emulation endpoint, one request after another, so they keep their order. It's `/emulation` on the same host by default. Set `Config.EmulationEndpoint` if yours is different, for example when a proxy adds a prefix to the path. If the client connects and then keeps reconnecting, look at the error in `OnError`: it has the address and the status.
 
 ## Callbacks should not block
 
