@@ -473,7 +473,9 @@ func (s *Subscription) sendUnsubscribeLocked() {
 		return
 	}
 	s.centrifuge.sendUnsubscribe(t, s.Channel, func(_ UnsubscribeResult, err error) {
-		if err != nil {
+		// With ErrClientDisconnected the connection has ended already, maybe with
+		// a code that says to stop.
+		if err != nil && !errors.Is(err, ErrClientDisconnected) {
 			go s.centrifuge.handleTransportDisconnect(t, &disconnect{Code: connectingUnsubscribeError, Reason: "unsubscribe error", Reconnect: true})
 		}
 	})

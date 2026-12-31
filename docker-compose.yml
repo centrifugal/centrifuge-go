@@ -10,6 +10,7 @@ services:
       # The client stays insecure, so connecting without a token still works.
       CENTRIFUGO_CLIENT_TOKEN_HMAC_SECRET_KEY: "secret"
       CENTRIFUGO_HTTP_API_KEY: "test-api-key"
+      CENTRIFUGO_HTTP_STREAM_ENABLED: "true"
       CENTRIFUGO_CHANNEL_WITHOUT_NAMESPACE_DELTA_PUBLISH: "true"
       CENTRIFUGO_CHANNEL_WITHOUT_NAMESPACE_ALLOWED_DELTA_TYPES: "fossil"
       CENTRIFUGO_CHANNEL_WITHOUT_NAMESPACE_HISTORY_SIZE: "100"

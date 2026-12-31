@@ -10,6 +10,8 @@ type reconnectStrategy interface {
 	timeBeforeNextAttempt(attempt int) time.Duration
 }
 
+const defaultMaxReconnectDelay = 20 * time.Second
+
 type backoffReconnect struct {
 	// Factor is the multiplying factor for each increment step.
 	Factor float64
@@ -38,7 +40,7 @@ func newBackoffReconnect(minDelay, maxDelay time.Duration) reconnectStrategy {
 		minDelay = 100 * time.Millisecond
 	}
 	if maxDelay == 0 {
-		maxDelay = 20 * time.Second
+		maxDelay = defaultMaxReconnectDelay
 	}
 	return &backoffReconnect{
 		MinDelay: minDelay,

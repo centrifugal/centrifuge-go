@@ -9,8 +9,36 @@ import (
 	"time"
 )
 
+// TransportType is a way to connect to a server.
+type TransportType string
+
+const (
+	// TransportWebsocket is WebSocket, with ws:// and wss:// endpoints.
+	TransportWebsocket TransportType = "websocket"
+	// TransportHTTPStream is HTTP streaming, with http:// and https:// endpoints:
+	// messages come in the response to one long request, commands go in separate
+	// requests. For networks where WebSocket doesn't work. It must be enabled in
+	// the server.
+	TransportHTTPStream TransportType = "http_stream"
+)
+
+// TransportEndpoint is a transport with the endpoint to use it with.
+type TransportEndpoint struct {
+	Transport TransportType
+	Endpoint  string
+}
+
 // Config contains various client options.
 type Config struct {
+	// Fallbacks are tried in this order when the client can't reach the server
+	// with the endpoint passed to NewJsonClient or NewProtobufClient. The first
+	// transport that reaches the server is used for reconnects too, until
+	// Client.Disconnect: the next Client.Connect starts from the main endpoint
+	// again. ConnectedEvent.Transport tells which one is in use.
+	Fallbacks []TransportEndpoint
+	// EmulationEndpoint is the URL that HTTP streaming sends commands to. By
+	// default, it's /emulation on the host of the HTTP streaming endpoint.
+	EmulationEndpoint string
 	// Token for a connection authentication.
 	Token string
 	// GetToken called by SDK to get or refresh connection token.
@@ -18,9 +46,11 @@ type Config struct {
 	// Data is an arbitrary data which can be sent to a server in a Connect command.
 	// Make sure it's a valid JSON when using JSON protocol client.
 	Data []byte
-	// CookieJar specifies the cookie jar to send in WebSocket Upgrade request.
+	// CookieJar specifies the cookie jar to send in WebSocket Upgrade request and
+	// in requests of HTTP streaming.
 	CookieJar http.CookieJar
-	// Header specifies custom HTTP Header to send in WebSocket Upgrade request.
+	// Header specifies custom HTTP Header to send in WebSocket Upgrade request and
+	// in requests of HTTP streaming.
 	Header http.Header
 	// Name allows setting client name. You should only use a limited
 	// amount of client names throughout your applications – i.e. don't
@@ -39,7 +69,8 @@ type Config struct {
 	// NetDialContext specifies the dial function for creating TCP connections. If
 	// NetDialContext is nil, net.DialContext is used.
 	NetDialContext func(ctx context.Context, network, addr string) (net.Conn, error)
-	// ReadTimeout is how long to wait read operations to complete.
+	// ReadTimeout is how long to wait read operations to complete. Requests with
+	// commands of HTTP streaming must complete within it too.
 	// Zero value means 5 * time.Second.
 	ReadTimeout time.Duration
 	// WriteTimeout is Websocket write timeout.

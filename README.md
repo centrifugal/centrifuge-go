@@ -1,6 +1,6 @@
 [![GoDoc](https://pkg.go.dev/badge/centrifugal/centrifuge-go)](https://pkg.go.dev/github.com/centrifugal/centrifuge-go)
 
-Websocket client for [Centrifugo](https://github.com/centrifugal/centrifugo) server and [Centrifuge](https://github.com/centrifugal/centrifuge) library.
+WebSocket and HTTP streaming client for [Centrifugo](https://github.com/centrifugal/centrifugo) server and [Centrifuge](https://github.com/centrifugal/centrifuge) library.
 
 There is no v1 release of this library yet – API still evolves. At the moment patch version updates only contain backwards compatible changes, minor version updates can have backwards incompatible API changes.
 
@@ -9,6 +9,28 @@ Check out [client SDK API specification](https://centrifugal.dev/docs/transports
 The features implemented by this SDK can be found in [SDK feature matrix](https://centrifugal.dev/docs/transports/client_sdk#sdk-feature-matrix).
 
 > **The latest `centrifuge-go` is compatible with [Centrifugo](https://github.com/centrifugal/centrifugo) server v6, v5 and v4, and [Centrifuge](https://github.com/centrifugal/centrifuge) >= 0.25.0. For Centrifugo v2, Centrifugo v3 and Centrifuge < 0.25.0 you should use `centrifuge-go` v0.8.x.**
+
+## HTTP streaming and fallbacks
+
+By default, the client uses WebSocket. For networks where WebSocket doesn't work you can add other transports to try:
+
+```go
+client := centrifuge.NewJsonClient("wss://example.com/connection/websocket", centrifuge.Config{
+    Fallbacks: []centrifuge.TransportEndpoint{
+        {Transport: centrifuge.TransportHTTPStream, Endpoint: "https://example.com/connection/http_stream"},
+    },
+})
+```
+
+The client tries the main endpoint first, then the fallbacks in order. It keeps the first transport that reaches the server, until you call `Disconnect`. `ConnectedEvent.Transport` tells which one is in use.
+
+An `https://` (or `http://`) endpoint means HTTP streaming, so it can also be the main one, with or without a WebSocket fallback:
+
+```go
+client := centrifuge.NewJsonClient("https://example.com/connection/http_stream", centrifuge.Config{})
+```
+
+[HTTP streaming](https://centrifugal.dev/docs/transports/http_stream) must be enabled in the server. Messages from the server come in the response to one long request. Commands go in separate requests to the emulation endpoint, one request after another, so they keep their order. It's `/emulation` on the same host by default, set `Config.EmulationEndpoint` if yours is different.
 
 ## Callbacks should not block
 
