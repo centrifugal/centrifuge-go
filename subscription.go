@@ -46,6 +46,14 @@ type SubscriptionConfig struct {
 	// Recoverable flag asks server to make Subscription recoverable. Only makes sense
 	// in channels with history stream on.
 	Recoverable bool
+	// Since is a stream position to start from: the first subscribe recovers
+	// publications after it. Later the SDK uses the position it has reached.
+	// The zero StreamPosition means the beginning of the stream: if the history
+	// doesn't go back that far, SubscribedEvent has Recovered false and nothing
+	// is recovered. In cache recovery mode it gives the latest publication.
+	// Only makes sense in channels with recovery on. With GetState too, Since is
+	// tried first, and GetState is called only if the server can't recover from it.
+	Since *StreamPosition
 	// JoinLeave flag asks server to push join/leave messages.
 	JoinLeave bool
 	// Delta allows to specify delta type for the subscription. By default, no delta is used.
@@ -121,6 +129,11 @@ func newSubscription(c *Client, channel string, config ...SubscriptionConfig) *S
 		s.deltaType = cfg.Delta
 		s.tagsFilter = cfg.TagsFilter
 		s.getState = cfg.GetState
+		if cfg.Since != nil {
+			s.recover = true
+			s.offset = cfg.Since.Offset
+			s.epoch = cfg.Since.Epoch
+		}
 	}
 	return s
 }
@@ -656,6 +669,11 @@ func (s *Subscription) moveToSubscribed(res *protocol.SubscribeResult, connGener
 	}
 	if res.Recoverable {
 		s.recover = true
+	} else if s.getState == nil {
+		// The channel has no recovery: don't ask for it again, or every
+		// resubscribe would report a failed one. With GetState the flag stays, it
+		// also says that the state was loaded.
+		s.recover = false
 	}
 	s.resubscribeAttempts = 0
 	if s.resubscribeTimer != nil {
