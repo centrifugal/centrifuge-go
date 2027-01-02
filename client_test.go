@@ -2033,6 +2033,83 @@ func TestServerSubscriptionPushDuringClose(t *testing.T) {
 	client.mu.Unlock()
 }
 
+// The same for what the server sends, when Disconnect comes while it is handled.
+func TestServerPushDuringDisconnect(t *testing.T) {
+	s := NewFakeServer(t)
+	s.ConnectResult = &protocol.ConnectResult{
+		Client: "fake-client",
+		Subs:   map[string]*protocol.SubscribeResult{"news": {}},
+	}
+	client := NewProtobufClient(s.URL(), Config{})
+	t.Cleanup(client.Close)
+	events := make(chan string, 8)
+	subscribed := make(chan struct{}, 1)
+	client.OnSubscribed(func(ServerSubscribedEvent) { subscribed <- struct{}{} })
+	client.OnDisconnected(func(DisconnectedEvent) { events <- "disconnected" })
+	client.OnPublication(func(ServerPublicationEvent) { events <- "publication" })
+	client.OnJoin(func(ServerJoinEvent) { events <- "join" })
+	client.OnLeave(func(ServerLeaveEvent) { events <- "leave" })
+	client.OnMessage(func(MessageEvent) { events <- "message" })
+	_ = client.Connect()
+	waitCh(t, subscribed, "subscribed")
+	client.mu.Lock()
+	tr := client.transport
+	client.mu.Unlock()
+	_ = client.Disconnect()
+	if e := waitCh(t, events, "disconnected"); e != "disconnected" {
+		t.Fatalf("got %q", e)
+	}
+	// Read before the disconnect, handled after it.
+	info := &protocol.ClientInfo{Client: "c"}
+	pushes := []*protocol.Push{
+		{Channel: "news", Pub: &protocol.Publication{Data: []byte("1")}},
+		{Channel: "news", Join: &protocol.Join{Info: info}},
+		{Channel: "news", Leave: &protocol.Leave{Info: info}},
+		{Message: &protocol.Message{Data: []byte("1")}},
+	}
+	for _, push := range pushes {
+		client.handlePush(tr, push)
+	}
+	// The same when the client has connected again meanwhile.
+	_ = client.Connect()
+	waitCh(t, subscribed, "subscribed again")
+	for _, push := range pushes {
+		client.handlePush(tr, push)
+	}
+	for len(events) > 0 {
+		t.Errorf("%s after disconnected", <-events)
+	}
+}
+
+// Close unsubscribes the subscriptions it finds: it can't come between the checks of
+// Subscribe and the change of the state, which would leave it subscribing forever.
+func TestSubscribeDuringClose(t *testing.T) {
+	client := NewProtobufClient("ws://127.0.0.1:1/connection/websocket", Config{})
+	t.Cleanup(client.Close)
+	sub, err := client.NewSubscription("news")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub.mu.Lock() // Subscribe stops before it changes the state.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = sub.Subscribe()
+	}()
+	time.Sleep(50 * time.Millisecond)
+	if client.mu.TryLock() {
+		// As Close does.
+		client.setStateLocked(StateClosed)
+		client.mu.Unlock()
+	}
+	sub.mu.Unlock()
+	waitCh(t, done, "Subscribe")
+	client.Close()
+	if state := sub.State(); state != SubStateUnsubscribed {
+		t.Fatalf("the subscription is %s after Close", state)
+	}
+}
+
 func TestCloseFromEventHandler(t *testing.T) {
 	s := NewFakeServer(t)
 	client := NewProtobufClient(s.URL(), Config{})

@@ -375,14 +375,6 @@ func (c *Client) RemoveSubscription(sub *Subscription) error {
 	return nil
 }
 
-// isRegistered reports whether sub is the Subscription registered for its
-// channel.
-func (c *Client) isRegistered(sub *Subscription) bool {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.subs[sub.Channel] == sub
-}
-
 // GetSubscription allows getting Subscription from the internal client registry.
 func (c *Client) GetSubscription(channel string) (*Subscription, bool) {
 	c.mu.RLock()
@@ -1258,17 +1250,19 @@ func (c *Client) handle(t transport, reply *protocol.Reply) {
 	}
 }
 
-func (c *Client) handleMessage(msg *protocol.Message) error {
-	var handler MessageHandler
-	if c.events != nil && c.events.onMessage != nil {
-		handler = c.events.onMessage
-	}
-	if handler != nil {
-		event := MessageEvent{Data: msg.Data}
-		c.runHandlerSync(func() {
-			handler(event)
+func (c *Client) handleMessage(t transport, msg *protocol.Message) error {
+	c.mu.Lock()
+	var done chan struct{}
+	// The connection may have ended since the push was read. Queued in this lock
+	// hold (see queueEvent).
+	if c.state == StateConnected && c.transport == t && c.events != nil && c.events.onMessage != nil {
+		handler := c.events.onMessage
+		done = c.queueData(func() {
+			handler(MessageEvent{Data: msg.Data})
 		})
 	}
+	c.mu.Unlock()
+	c.waitEvent(done)
 	return nil
 }
 
@@ -1312,10 +1306,10 @@ func (c *Client) handlePush(t transport, push *protocol.Push) {
 	}
 	switch {
 	case push.Message != nil:
-		_ = c.handleMessage(push.Message)
+		_ = c.handleMessage(t, push.Message)
 	case push.Unsubscribe != nil:
 		if !ok {
-			c.handleServerUnsub(channel, push.Unsubscribe)
+			c.handleServerUnsub(t, channel, push.Unsubscribe)
 			return
 		}
 		sub.handleUnsubscribe(push.Unsubscribe)
@@ -1324,7 +1318,7 @@ func (c *Client) handlePush(t transport, push *protocol.Push) {
 			if push.Id > 0 {
 				return // Compacted push with unknown ID (e.g. already unsubscribed) — drop.
 			}
-			c.handleServerPublication(channel, push.Pub)
+			c.handleServerPublication(t, channel, push.Pub)
 			return
 		}
 		sub.handlePublication(push.Pub)
@@ -1333,7 +1327,7 @@ func (c *Client) handlePush(t transport, push *protocol.Push) {
 			if push.Id > 0 {
 				return // Compacted push with unknown ID — drop.
 			}
-			c.handleServerJoin(channel, push.Join)
+			c.handleServerJoin(t, channel, push.Join)
 			return
 		}
 		sub.handleJoin(push.Join.Info)
@@ -1342,7 +1336,7 @@ func (c *Client) handlePush(t transport, push *protocol.Push) {
 			if push.Id > 0 {
 				return // Compacted push with unknown ID — drop.
 			}
-			c.handleServerLeave(channel, push.Leave)
+			c.handleServerLeave(t, channel, push.Leave)
 			return
 		}
 		sub.handleLeave(push.Leave.Info)
@@ -1351,7 +1345,7 @@ func (c *Client) handlePush(t transport, push *protocol.Push) {
 			// Client-side subscription exists.
 			return
 		}
-		c.handleServerSub(channel, push.Subscribe)
+		c.handleServerSub(t, channel, push.Subscribe)
 		return
 	case push.Disconnect != nil:
 		code := push.Disconnect.Code
@@ -1363,10 +1357,11 @@ func (c *Client) handlePush(t transport, push *protocol.Push) {
 	}
 }
 
-func (c *Client) handleServerPublication(channel string, pub *protocol.Publication) {
+func (c *Client) handleServerPublication(t transport, channel string, pub *protocol.Publication) {
 	c.mu.Lock()
 	serverSub, ok := c.serverSubs[channel]
-	if !ok {
+	// The connection may have ended since the push was read.
+	if !ok || c.state != StateConnected || c.transport != t {
 		c.mu.Unlock()
 		return
 	}
@@ -1391,10 +1386,11 @@ func (c *Client) handleServerPublication(channel string, pub *protocol.Publicati
 	c.waitEvent(done)
 }
 
-func (c *Client) handleServerJoin(channel string, join *protocol.Join) {
+func (c *Client) handleServerJoin(t transport, channel string, join *protocol.Join) {
 	c.mu.Lock()
 	_, ok := c.serverSubs[channel]
-	if !ok {
+	// The connection may have ended since the push was read.
+	if !ok || c.state != StateConnected || c.transport != t {
 		c.mu.Unlock()
 		return
 	}
@@ -1409,10 +1405,11 @@ func (c *Client) handleServerJoin(channel string, join *protocol.Join) {
 	c.waitEvent(done)
 }
 
-func (c *Client) handleServerLeave(channel string, leave *protocol.Leave) {
+func (c *Client) handleServerLeave(t transport, channel string, leave *protocol.Leave) {
 	c.mu.Lock()
 	_, ok := c.serverSubs[channel]
-	if !ok {
+	// The connection may have ended since the push was read.
+	if !ok || c.state != StateConnected || c.transport != t {
 		c.mu.Unlock()
 		return
 	}
@@ -1427,11 +1424,11 @@ func (c *Client) handleServerLeave(channel string, leave *protocol.Leave) {
 	c.waitEvent(done)
 }
 
-func (c *Client) handleServerSub(channel string, sub *protocol.Subscribe) {
+func (c *Client) handleServerSub(t transport, channel string, sub *protocol.Subscribe) {
 	c.mu.Lock()
 	_, ok := c.serverSubs[channel]
 	// The connection may have ended since the push was read.
-	if ok || c.state != StateConnected {
+	if ok || c.state != StateConnected || c.transport != t {
 		c.mu.Unlock()
 		return
 	}
@@ -1467,11 +1464,11 @@ func (c *Client) handleServerSub(channel string, sub *protocol.Subscribe) {
 	c.waitEvent(done)
 }
 
-func (c *Client) handleServerUnsub(channel string, _ *protocol.Unsubscribe) {
+func (c *Client) handleServerUnsub(t transport, channel string, _ *protocol.Unsubscribe) {
 	c.mu.Lock()
 	_, ok := c.serverSubs[channel]
 	// The connection may have ended since the push was read.
-	if !ok || c.state != StateConnected {
+	if !ok || c.state != StateConnected || c.transport != t {
 		c.mu.Unlock()
 		return
 	}

@@ -513,22 +513,30 @@ func (s *Subscription) SetTagsFilter(tagsFilter *FilterNode) error {
 
 // Subscribe allows initiating subscription process.
 func (s *Subscription) Subscribe() error {
-	if s.centrifuge.isClosed() {
+	c := s.centrifuge
+	// The state changes in the lock hold of the checks: Close unsubscribes the
+	// subscriptions it finds, this one must not become subscribing after that.
+	c.mu.RLock()
+	if c.state == StateClosed {
+		c.mu.RUnlock()
 		return ErrClientClosed
 	}
 	// Pushes and resubscribes reach a Subscription through the client's
 	// registry: a removed one would report subscribed and receive nothing.
-	if !s.centrifuge.isRegistered(s) {
+	if c.subs[s.Channel] != s {
+		c.mu.RUnlock()
 		return errors.New("subscription was removed from the client")
 	}
 	s.mu.Lock()
 	if s.state == SubStateSubscribed || s.state == SubStateSubscribing {
 		s.mu.Unlock()
+		c.mu.RUnlock()
 		return nil
 	}
 	s.state = SubStateSubscribing
 	s.queueSubscribingLocked(subscribingSubscribeCalled, "subscribe called")
 	s.mu.Unlock()
+	c.mu.RUnlock()
 
 	if !s.centrifuge.isConnected() {
 		return nil
