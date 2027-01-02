@@ -105,9 +105,11 @@ type Client struct {
 	reconnectTimer  *time.Timer
 	refreshTimer    *time.Timer
 	refreshRequired bool
-	logCh           chan LogEntry
-	logCloseCh      chan struct{}
-	logCloseOnce    sync.Once
+	// The token of the last connect command.
+	sentToken    string
+	logCh        chan LogEntry
+	logCloseCh   chan struct{}
+	logCloseOnce sync.Once
 }
 
 // NewJsonClient initializes Client which uses JSON-based protocol internally.
@@ -559,6 +561,12 @@ func (c *Client) moveToDisconnectedIf(current func() bool, d *disconnect) bool {
 	}
 
 	prevState := c.state
+	if d.Code == disconnectInvalidToken && prevState == StateConnecting &&
+		c.config.GetToken != nil && c.token == c.sentToken {
+		// The server refused the token of the connect: a later Connect gets a new one
+		// instead of trying the same again, unless the application set one meanwhile.
+		c.token = ""
+	}
 	c.setStateLocked(StateDisconnected)
 	c.clearConnectedState()
 	c.resolveConnectFutures(ErrClientDisconnected)
@@ -1581,6 +1589,9 @@ func (c *Client) startReconnectingIf(current func() bool) error {
 				return nil
 			}
 			c.token = newToken
+			// The token is kept for the next attempts, also when this one fails before
+			// the server saw it.
+			c.refreshRequired = false
 			c.mu.Unlock()
 		}
 	}
@@ -1634,7 +1645,6 @@ func (c *Client) startReconnectingIf(current func() bool) error {
 	if t.reachedServer() {
 		c.transportReached = true
 	}
-	c.refreshRequired = false
 	// The token the connect command below carries, see the handling of a token
 	// expired error.
 	connectToken := c.token
@@ -2193,6 +2203,7 @@ func (c *Client) sendConnect(t transport, fn func(*protocol.ConnectResult, error
 
 	req := &protocol.ConnectRequest{}
 	req.Token = c.token
+	c.sentToken = c.token
 	req.Name = c.config.Name
 	req.Version = c.config.Version
 	req.Data = c.data

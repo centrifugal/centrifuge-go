@@ -5,6 +5,8 @@ const (
 	disconnectedUnauthorized     uint32 = 1
 	disconnectBadProtocol        uint32 = 2
 	disconnectMessageSizeLimit   uint32 = 3
+	// The server refused the connection token.
+	disconnectInvalidToken uint32 = 3500
 )
 
 const (
