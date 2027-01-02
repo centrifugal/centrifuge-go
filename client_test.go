@@ -1963,6 +1963,76 @@ func TestCloseDropsQueuedMessages(t *testing.T) {
 	}
 }
 
+// An error that waits in the queue is dropped too.
+func TestCloseDropsQueuedError(t *testing.T) {
+	s := NewFakeServer(t)
+	client := NewProtobufClient(s.URL(), Config{MinReconnectDelay: time.Minute, MaxReconnectDelay: time.Minute})
+	t.Cleanup(client.Close)
+	events := make(chan string, 16)
+	connected := make(chan struct{}, 1)
+	client.OnConnected(func(ConnectedEvent) { connected <- struct{}{} })
+	client.OnError(func(e ErrorEvent) { events <- "error: " + e.Error.Error() })
+	client.OnDisconnected(func(DisconnectedEvent) { events <- "disconnected" })
+	_ = client.Connect()
+	waitCh(t, connected, "connected")
+	started, release := make(chan struct{}), make(chan struct{})
+	client.queueEvent(func() {
+		close(started)
+		<-release
+	})
+	waitCh(t, started, "handler")
+	s.mu.Lock()
+	_ = s.current.WriteMessage(websocket.BinaryMessage, []byte{5, 0xff, 0xff, 0xff, 0xff, 0xff})
+	s.mu.Unlock()
+	waitCondition(t, "the error to be queued", func() bool { return client.State() == StateConnecting })
+	client.Close()
+	close(release)
+	client.eventQueue.waitClose()
+	close(events)
+	var got []string
+	for e := range events {
+		got = append(got, e)
+	}
+	if len(got) != 1 || got[0] != "disconnected" {
+		t.Fatalf("got %v, expected only disconnected", got)
+	}
+}
+
+// Close may come while a push is being handled: the push has no effect then, its
+// event would come after the disconnected event.
+func TestServerSubscriptionPushDuringClose(t *testing.T) {
+	s := NewFakeServer(t)
+	s.ConnectResult = &protocol.ConnectResult{
+		Client: "fake-client",
+		Subs:   map[string]*protocol.SubscribeResult{"old": {}},
+	}
+	client := NewProtobufClient(s.URL(), Config{})
+	t.Cleanup(client.Close)
+	events := make(chan string, 4)
+	client.OnSubscribed(func(e ServerSubscribedEvent) { events <- "subscribed " + e.Channel })
+	client.OnUnsubscribed(func(e ServerUnsubscribedEvent) { events <- "unsubscribed " + e.Channel })
+	_ = client.Connect()
+	if e := waitCh(t, events, "subscribed"); e != "subscribed old" {
+		t.Fatalf("got %q", e)
+	}
+	// As Close does first; its events are queued later.
+	client.mu.Lock()
+	tr := client.transport
+	client.setStateLocked(StateClosed)
+	client.mu.Unlock()
+	client.handlePush(tr, &protocol.Push{Channel: "new", Subscribe: &protocol.Subscribe{}})
+	client.handlePush(tr, &protocol.Push{Channel: "old", Unsubscribe: &protocol.Unsubscribe{Code: 2000}})
+	select {
+	case e := <-events:
+		t.Fatalf("got %q after the client was closed", e)
+	default:
+	}
+	// Let Close do the rest.
+	client.mu.Lock()
+	client.setStateLocked(StateConnected)
+	client.mu.Unlock()
+}
+
 func TestCloseFromEventHandler(t *testing.T) {
 	s := NewFakeServer(t)
 	client := NewProtobufClient(s.URL(), Config{})

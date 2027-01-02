@@ -759,7 +759,7 @@ func (c *Client) queueTransportErrorLocked(err error) chan struct{} {
 		return nil
 	}
 	handler := c.events.onError
-	return c.queueEvent(func() {
+	return c.queueData(func() {
 		handler(ErrorEvent{Error: TransportError{err}})
 	})
 }
@@ -1161,7 +1161,7 @@ func (c *Client) runUnlessClosed(fn func()) {
 }
 
 // queueData is queueEvent for an event that isn't a state change, such as a
-// publication: it's dropped when the client is closed before it ran.
+// publication or an error: it's dropped when the client is closed before it ran.
 func (c *Client) queueData(fn func()) chan struct{} {
 	return c.queueEvent(func() { c.runUnlessClosed(fn) })
 }
@@ -1430,7 +1430,8 @@ func (c *Client) handleServerLeave(channel string, leave *protocol.Leave) {
 func (c *Client) handleServerSub(channel string, sub *protocol.Subscribe) {
 	c.mu.Lock()
 	_, ok := c.serverSubs[channel]
-	if ok {
+	// The connection may have ended since the push was read.
+	if ok || c.state != StateConnected {
 		c.mu.Unlock()
 		return
 	}
@@ -1469,7 +1470,8 @@ func (c *Client) handleServerSub(channel string, sub *protocol.Subscribe) {
 func (c *Client) handleServerUnsub(channel string, _ *protocol.Unsubscribe) {
 	c.mu.Lock()
 	_, ok := c.serverSubs[channel]
-	if !ok {
+	// The connection may have ended since the push was read.
+	if !ok || c.state != StateConnected {
 		c.mu.Unlock()
 		return
 	}
