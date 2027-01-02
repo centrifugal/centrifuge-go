@@ -1686,6 +1686,13 @@ func (c *Client) startReconnectingIf(current func() bool) error {
 			// is reported, because Connect may wait for it in an event handler, or
 			// with a lock held that the error handler needs.
 			connectErr = err
+			// Before the error is reported: its handler may disconnect, and a later
+			// Connect must not send the expired token again. Without GetToken only the
+			// application can replace it: a SetToken while this connect was pending
+			// already did, and one from the handler clears refreshRequired.
+			if isTokenExpiredError(err) && (c.config.GetToken != nil || c.token == connectToken) {
+				c.refreshRequired = true
+			}
 			c.attemptFailedLocked(t)
 			c.setTransportLocked(nil)
 			c.mu.Unlock()
@@ -1701,12 +1708,6 @@ func (c *Client) startReconnectingIf(current func() bool) error {
 						})
 					}
 					return
-				}
-				// Without GetToken only the application can replace the expired
-				// token. A SetToken while this connect was pending, e.g. from the
-				// OnError handler of this error, already did: connect with it.
-				if c.config.GetToken != nil || c.token == connectToken {
-					c.refreshRequired = true
 				}
 				c.scheduleReconnectLocked()
 				return

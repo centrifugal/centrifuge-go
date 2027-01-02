@@ -535,6 +535,37 @@ func TestInvalidTokenIsReplacedByNextConnect(t *testing.T) {
 	}
 }
 
+// The expired token isn't sent again, also when the handler of its error disconnects.
+func TestExpiredTokenIsReplacedAfterDisconnectInOnError(t *testing.T) {
+	s := NewFakeServer(t)
+	s.OnCommand = func(cmd *protocol.Command) *protocol.Reply {
+		if cmd.Connect != nil && cmd.Connect.Token == "expired" {
+			return &protocol.Reply{Id: cmd.Id, Error: &protocol.Error{Code: 109, Message: "token expired"}}
+		}
+		return nil
+	}
+	client := NewProtobufClient(s.URL(), Config{
+		Token:    "expired",
+		GetToken: func(ConnectionTokenEvent) (string, error) { return "new", nil },
+	})
+	t.Cleanup(client.Close)
+	connected := make(chan struct{}, 1)
+	client.OnConnected(func(ConnectedEvent) { connected <- struct{}{} })
+	disconnected := make(chan struct{}, 4)
+	client.OnDisconnected(func(DisconnectedEvent) { disconnected <- struct{}{} })
+	client.OnError(func(ErrorEvent) { _ = client.Disconnect() })
+	_ = client.Connect()
+	waitCh(t, disconnected, "disconnected")
+	_ = client.Connect()
+	select {
+	case <-connected:
+	case <-disconnected:
+		t.Fatal("the expired token was sent again")
+	case <-time.After(5 * time.Second):
+		t.Fatal("timeout waiting to connect")
+	}
+}
+
 func TestSetTokenFromOnErrorOfExpiredTokenConnects(t *testing.T) {
 	s := NewFakeServer(t)
 	s.OnCommand = func(cmd *protocol.Command) *protocol.Reply {
