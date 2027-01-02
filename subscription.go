@@ -1009,24 +1009,27 @@ func (s *Subscription) handleLeave(info *protocol.ClientInfo) {
 }
 
 func (s *Subscription) handleUnsubscribe(unsubscribe *protocol.Unsubscribe) {
-	if unsubscribe.Code < 2500 {
-		// A subscribe still in flight is applied by the server after this push:
-		// unsubscribe again, or the server keeps a subscription the client
-		// doesn't track. The server ignores it when there is nothing to remove.
-		s.mu.Lock()
-		if s.inflight.Load() {
-			s.sendUnsubscribeLocked()
-		}
-		s.moveToUnsubscribedLocked(unsubscribe.Code, unsubscribe.Reason, ErrSubscriptionUnsubscribed)
-	} else {
-		if unsubscribe.Code == unsubscribedStateInvalidated {
-			// State invalidated: drop the subscription token and cached state so
-			// the resubscribe below obtains a fresh token and re-syncs.
-			s.invalidateState()
-		}
-		s.moveToSubscribing(unsubscribe.Code, unsubscribe.Reason)
-		s.resubscribe()
+	s.mu.Lock()
+	if s.state != SubStateSubscribed && unsubscribe.Code != unsubscribedStateInvalidated {
+		// It ends an earlier subscription: the server unsubscribes only after it
+		// replied to the subscribe. Unsubscribe, maybe followed by Subscribe, was
+		// called before the push arrived, and the last call wins. An invalidated
+		// state still counts: a token being fetched may be the invalid one.
+		s.mu.Unlock()
+		return
 	}
+	if unsubscribe.Code < 2500 {
+		s.moveToUnsubscribedLocked(unsubscribe.Code, unsubscribe.Reason, ErrSubscriptionUnsubscribed)
+		return
+	}
+	s.mu.Unlock()
+	if unsubscribe.Code == unsubscribedStateInvalidated {
+		// State invalidated: drop the subscription token and cached state so
+		// the resubscribe below obtains a fresh token and re-syncs.
+		s.invalidateState()
+	}
+	s.moveToSubscribing(unsubscribe.Code, unsubscribe.Reason)
+	s.resubscribe()
 }
 
 // invalidateState resets cached subscription state on "state invalidated"

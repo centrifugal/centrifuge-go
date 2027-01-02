@@ -1598,30 +1598,46 @@ func TestSubscribeAfterUnsubscribeWithSubscribePending(t *testing.T) {
 	}
 }
 
-func TestServerUnsubscribeWithSubscribePendingCleansUp(t *testing.T) {
-	s := NewFakeServer(t)
-	subscribeReceived, releaseSubscribe := holdFirstSubscribe(t, s)
-	client := connectFakeClient(t, s, Config{})
-	sub, err := client.NewSubscription("news")
-	if err != nil {
-		t.Fatal(err)
-	}
-	unsubscribedCh := make(chan UnsubscribedEvent, 2)
-	sub.OnUnsubscribed(func(e UnsubscribedEvent) { unsubscribedCh <- e })
+// The server's unsubscribe can arrive when the application has already called
+// Unsubscribe and Subscribe: it's about the earlier subscription, and the last call
+// wins.
+func TestLateServerUnsubscribeIgnored(t *testing.T) {
+	for _, code := range []uint32{2000, 2500} {
+		t.Run(strconv.Itoa(int(code)), func(t *testing.T) {
+			s := NewFakeServer(t)
+			subscribeReceived, releaseSubscribe := holdFirstSubscribe(t, s)
+			client := connectFakeClient(t, s, Config{})
+			sub, err := client.NewSubscription("news")
+			if err != nil {
+				t.Fatal(err)
+			}
+			message := make(chan struct{}, 1)
+			client.OnMessage(func(MessageEvent) { message <- struct{}{} })
+			subscribed := make(chan struct{}, 2)
+			sub.OnSubscribed(func(SubscribedEvent) { subscribed <- struct{}{} })
+			sub.OnUnsubscribed(func(e UnsubscribedEvent) {
+				if e.Code != unsubscribedClientClosed {
+					t.Errorf("unexpected event %+v", e)
+				}
+			})
+			var subscribing atomic.Int32
+			sub.OnSubscribing(func(SubscribingEvent) { subscribing.Add(1) })
 
-	_ = sub.Subscribe()
-	waitCh(t, subscribeReceived, "subscribe command")
-	s.UnsubscribePush("news", 2000, "unsubscribed by server")
-	waitCh(t, unsubscribedCh, "unsubscribed")
-	releaseSubscribe()
-	time.Sleep(200 * time.Millisecond)
+			_ = sub.Subscribe()
+			waitCh(t, subscribeReceived, "subscribe command")
+			s.UnsubscribePush("news", code, "by server")
+			s.SendPush(&protocol.Push{Message: &protocol.Message{Data: []byte("1")}})
+			waitCh(t, message, "message after the unsubscribe")
+			releaseSubscribe()
+			waitCh(t, subscribed, "subscribed")
 
-	commands := subscriptionCommands(s, "news")
-	if len(commands) == 0 || commands[len(commands)-1] != "unsubscribe" {
-		t.Fatalf("the server applied the pending subscribe and received %v after it: it keeps a subscription the client doesn't track", commands)
-	}
-	if state := sub.State(); state != SubStateUnsubscribed {
-		t.Fatalf("expected unsubscribed, got %s", state)
+			if commands := subscriptionCommands(s, "news"); len(commands) != 1 {
+				t.Fatalf("the server received %v, expected one subscribe", commands)
+			}
+			if n := subscribing.Load(); n != 1 {
+				t.Fatalf("%d subscribing events, expected 1", n)
+			}
+		})
 	}
 }
 
@@ -1777,6 +1793,36 @@ func TestConnectFromHandlerWithDialErrorReported(t *testing.T) {
 	var transportErr TransportError
 	if err := waitCh(t, errorCh, "dial error"); !errors.As(err, &transportErr) {
 		t.Fatalf("expected TransportError, got %v", err)
+	}
+}
+
+// A subscribe that waits for a retry goes on waiting when the server's unsubscribe
+// of the earlier subscription arrives.
+func TestLateServerUnsubscribeKeepsRetryDelay(t *testing.T) {
+	s := NewFakeServer(t)
+	s.OnCommand = func(cmd *protocol.Command) *protocol.Reply {
+		if cmd.Subscribe != nil {
+			return &protocol.Reply{Id: cmd.Id, Error: &protocol.Error{Code: 100, Message: "internal", Temporary: true}}
+		}
+		return nil
+	}
+	client := connectFakeClient(t, s, Config{})
+	message := make(chan struct{}, 1)
+	client.OnMessage(func(MessageEvent) { message <- struct{}{} })
+	sub, err := client.NewSubscription("news", SubscriptionConfig{MinResubscribeDelay: time.Minute, MaxResubscribeDelay: time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	failed := make(chan struct{}, 4)
+	sub.OnError(func(SubscriptionErrorEvent) { failed <- struct{}{} })
+	_ = sub.Subscribe()
+	waitCh(t, failed, "subscribe error")
+	s.UnsubscribePush("news", 2500, "by server")
+	s.SendPush(&protocol.Push{Message: &protocol.Message{Data: []byte("1")}})
+	waitCh(t, message, "message after the unsubscribe")
+	time.Sleep(50 * time.Millisecond)
+	if commands := subscriptionCommands(s, "news"); len(commands) != 1 {
+		t.Fatalf("the server received %v, expected one subscribe", commands)
 	}
 }
 
