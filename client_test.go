@@ -2017,11 +2017,11 @@ func TestServerSubscriptionPushDuringClose(t *testing.T) {
 	}
 	// As Close does first; its events are queued later.
 	client.mu.Lock()
-	tr := client.transport
+	tr, generation := client.transport, client.connGeneration.Load()
 	client.setStateLocked(StateClosed)
 	client.mu.Unlock()
-	client.handlePush(tr, &protocol.Push{Channel: "new", Subscribe: &protocol.Subscribe{}})
-	client.handlePush(tr, &protocol.Push{Channel: "old", Unsubscribe: &protocol.Unsubscribe{Code: 2000}})
+	client.handlePush(tr, generation, &protocol.Push{Channel: "new", Subscribe: &protocol.Subscribe{}})
+	client.handlePush(tr, generation, &protocol.Push{Channel: "old", Unsubscribe: &protocol.Unsubscribe{Code: 2000}})
 	select {
 	case e := <-events:
 		t.Fatalf("got %q after the client was closed", e)
@@ -2053,7 +2053,7 @@ func TestServerPushDuringDisconnect(t *testing.T) {
 	_ = client.Connect()
 	waitCh(t, subscribed, "subscribed")
 	client.mu.Lock()
-	tr := client.transport
+	tr, generation := client.transport, client.connGeneration.Load()
 	client.mu.Unlock()
 	_ = client.Disconnect()
 	if e := waitCh(t, events, "disconnected"); e != "disconnected" {
@@ -2068,16 +2068,80 @@ func TestServerPushDuringDisconnect(t *testing.T) {
 		{Message: &protocol.Message{Data: []byte("1")}},
 	}
 	for _, push := range pushes {
-		client.handlePush(tr, push)
+		client.handlePush(tr, generation, push)
 	}
 	// The same when the client has connected again meanwhile.
 	_ = client.Connect()
 	waitCh(t, subscribed, "subscribed again")
 	for _, push := range pushes {
-		client.handlePush(tr, push)
+		client.handlePush(tr, generation, push)
 	}
 	for len(events) > 0 {
 		t.Errorf("%s after disconnected", <-events)
+	}
+}
+
+// A push of an earlier connection must not reach a subscription that has subscribed
+// again on a new one.
+func TestOldPushAfterResubscribe(t *testing.T) {
+	s := NewFakeServer(t)
+	client := NewProtobufClient(s.URL(), Config{})
+	t.Cleanup(client.Close)
+	sub, err := client.NewSubscription("news")
+	if err != nil {
+		t.Fatal(err)
+	}
+	subscribed := make(chan struct{}, 4)
+	events := make(chan string, 8)
+	sub.OnSubscribed(func(SubscribedEvent) { subscribed <- struct{}{} })
+	sub.OnPublication(func(PublicationEvent) { events <- "publication" })
+	sub.OnJoin(func(JoinEvent) { events <- "join" })
+	sub.OnLeave(func(LeaveEvent) { events <- "leave" })
+	_ = client.Connect()
+	_ = sub.Subscribe()
+	waitCh(t, subscribed, "subscribed")
+	client.mu.Lock()
+	tr, generation := client.transport, client.connGeneration.Load()
+	client.mu.Unlock()
+	_ = client.Disconnect()
+	_ = client.Connect()
+	waitCh(t, subscribed, "subscribed again")
+	info := &protocol.ClientInfo{Client: "c"}
+	for _, push := range []*protocol.Push{
+		{Channel: "news", Pub: &protocol.Publication{Data: []byte("1"), Offset: 1}},
+		{Channel: "news", Join: &protocol.Join{Info: info}},
+		{Channel: "news", Leave: &protocol.Leave{Info: info}},
+		{Channel: "news", Unsubscribe: &protocol.Unsubscribe{Code: 2000}},
+	} {
+		client.handlePush(tr, generation, push)
+	}
+	for len(events) > 0 {
+		t.Errorf("%s of the earlier connection", <-events)
+	}
+	if state := sub.State(); state != SubStateSubscribed {
+		t.Errorf("the subscription is %s after an old unsubscribe", state)
+	}
+}
+
+// A subscription that subscribes at that moment isn't removed.
+func TestRemoveSubscriptionDuringSubscribe(t *testing.T) {
+	client := NewProtobufClient("ws://127.0.0.1:1/connection/websocket", Config{})
+	t.Cleanup(client.Close)
+	sub, err := client.NewSubscription("news")
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.mu.Lock()
+	removed := make(chan error, 1)
+	go func() { removed <- client.RemoveSubscription(sub) }()
+	time.Sleep(50 * time.Millisecond)
+	// As Subscribe does.
+	sub.mu.Lock()
+	sub.state = SubStateSubscribing
+	sub.mu.Unlock()
+	client.mu.Unlock()
+	if err := waitCh(t, removed, "RemoveSubscription"); err == nil {
+		t.Fatal("removed a subscription that is subscribing")
 	}
 }
 

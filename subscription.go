@@ -964,9 +964,9 @@ func (s *Subscription) emitError(err error) {
 	}
 }
 
-func (s *Subscription) handlePublication(pub *protocol.Publication) {
+func (s *Subscription) handlePublication(generation int64, pub *protocol.Publication) {
 	s.mu.Lock()
-	if s.state != SubStateSubscribed {
+	if s.state != SubStateSubscribed || s.centrifuge.connGeneration.Load() != generation {
 		s.mu.Unlock()
 		return
 	}
@@ -999,9 +999,9 @@ func (s *Subscription) handlePublication(pub *protocol.Publication) {
 	s.centrifuge.waitEvent(done)
 }
 
-func (s *Subscription) handleJoin(info *protocol.ClientInfo) {
+func (s *Subscription) handleJoin(generation int64, info *protocol.ClientInfo) {
 	s.mu.Lock()
-	if s.state != SubStateSubscribed {
+	if s.state != SubStateSubscribed || s.centrifuge.connGeneration.Load() != generation {
 		s.mu.Unlock()
 		return
 	}
@@ -1016,9 +1016,9 @@ func (s *Subscription) handleJoin(info *protocol.ClientInfo) {
 	s.centrifuge.waitEvent(done)
 }
 
-func (s *Subscription) handleLeave(info *protocol.ClientInfo) {
+func (s *Subscription) handleLeave(generation int64, info *protocol.ClientInfo) {
 	s.mu.Lock()
-	if s.state != SubStateSubscribed {
+	if s.state != SubStateSubscribed || s.centrifuge.connGeneration.Load() != generation {
 		s.mu.Unlock()
 		return
 	}
@@ -1033,8 +1033,13 @@ func (s *Subscription) handleLeave(info *protocol.ClientInfo) {
 	s.centrifuge.waitEvent(done)
 }
 
-func (s *Subscription) handleUnsubscribe(unsubscribe *protocol.Unsubscribe) {
+func (s *Subscription) handleUnsubscribe(generation int64, unsubscribe *protocol.Unsubscribe) {
 	s.mu.Lock()
+	if s.centrifuge.connGeneration.Load() != generation {
+		// Sent on an earlier connection: this one has its own subscription.
+		s.mu.Unlock()
+		return
+	}
 	if s.state != SubStateSubscribed && unsubscribe.Code != unsubscribedStateInvalidated {
 		// It ends an earlier subscription: the server unsubscribes only after it
 		// replied to the subscribe. Unsubscribe, maybe followed by Subscribe, was
@@ -1047,13 +1052,13 @@ func (s *Subscription) handleUnsubscribe(unsubscribe *protocol.Unsubscribe) {
 		s.moveToUnsubscribedLocked(unsubscribe.Code, unsubscribe.Reason, ErrSubscriptionUnsubscribed)
 		return
 	}
-	s.mu.Unlock()
 	if unsubscribe.Code == unsubscribedStateInvalidated {
 		// State invalidated: drop the subscription token and cached state so
 		// the resubscribe below obtains a fresh token and re-syncs.
-		s.invalidateState()
+		s.invalidateStateLocked()
 	}
-	s.moveToSubscribing(unsubscribe.Code, unsubscribe.Reason)
+	s.moveToSubscribingLocked(unsubscribe.Code, unsubscribe.Reason)
+	s.mu.Unlock()
 	s.resubscribe()
 }
 
@@ -1076,6 +1081,10 @@ func (s *Subscription) handleUnsubscribe(unsubscribe *protocol.Unsubscribe) {
 func (s *Subscription) invalidateState() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.invalidateStateLocked()
+}
+
+func (s *Subscription) invalidateStateLocked() {
 	if s.pushID != 0 {
 		s.centrifuge.updateSubscriptionPushID(s, s.pushID, 0)
 		s.pushID = 0
