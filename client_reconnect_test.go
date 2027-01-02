@@ -432,6 +432,140 @@ func TestSetTokenKeepsRefreshRequiredWithGetToken(t *testing.T) {
 	}
 }
 
+// A token from GetToken is used until the server refuses it: attempts that fail
+// before the server saw it don't ask for another one.
+func TestTokenKeptWhenAttemptsFailAfterRefusedToken(t *testing.T) {
+	for _, how := range []string{"token expired error", "state invalidated"} {
+		t.Run(how, func(t *testing.T) {
+			s := NewFakeServer(t)
+			s.OnCommand = func(cmd *protocol.Command) *protocol.Reply {
+				if cmd.Connect != nil && cmd.Connect.Token == "expired" {
+					return &protocol.Reply{Id: cmd.Id, Error: &protocol.Error{Code: 109, Message: "token expired"}}
+				}
+				return nil
+			}
+			var refuse atomic.Int32 // Dials to refuse.
+			var calls atomic.Int32
+			config := Config{
+				Token:             "old",
+				MinReconnectDelay: 10 * time.Millisecond,
+				MaxReconnectDelay: 10 * time.Millisecond,
+				NetDialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+					if refuse.Add(-1) >= 0 {
+						return nil, errors.New("no network")
+					}
+					return (&net.Dialer{}).DialContext(ctx, network, addr)
+				},
+				GetToken: func(ConnectionTokenEvent) (string, error) {
+					return fmt.Sprintf("new %d", calls.Add(1)), nil
+				},
+			}
+			if how == "token expired error" {
+				config.Token = "expired"
+			}
+			client := NewProtobufClient(s.URL(), config)
+			t.Cleanup(client.Close)
+			connected := make(chan struct{}, 2)
+			client.OnConnected(func(ConnectedEvent) { connected <- struct{}{} })
+			client.OnError(func(e ErrorEvent) {
+				var connectError ConnectError
+				if errors.As(e.Error, &connectError) {
+					refuse.Store(3)
+				}
+			})
+			_ = client.Connect()
+			waitCh(t, connected, "connected")
+			if how == "state invalidated" {
+				refuse.Store(3)
+				s.SendPush(&protocol.Push{Disconnect: &protocol.Disconnect{Code: 3014, Reason: "state invalidated"}})
+				waitCh(t, connected, "connected again")
+			}
+			if left := refuse.Load(); left >= 0 {
+				t.Fatalf("%d dials were not refused yet, the test shows nothing", left)
+			}
+			if n := calls.Load(); n != 1 {
+				t.Fatalf("GetToken was called %d times, expected once", n)
+			}
+			received := s.Received()
+			for i := len(received) - 1; i >= 0; i-- {
+				if received[i].Connect != nil {
+					if token := received[i].Connect.Token; token != "new 1" {
+						t.Fatalf("connected with the token %q, expected the one GetToken returned", token)
+					}
+					break
+				}
+			}
+		})
+	}
+}
+
+// A token from GetToken that the server refuses as invalid isn't used again.
+func TestInvalidTokenIsReplacedByNextConnect(t *testing.T) {
+	s := NewFakeServer(t)
+	s.OnCommand = func(cmd *protocol.Command) *protocol.Reply {
+		if cmd.Connect != nil && cmd.Connect.Token == "new 1" {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			_ = s.current.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(3500, "invalid token"), time.Now().Add(time.Second))
+		}
+		return nil
+	}
+	var calls atomic.Int32
+	client := NewProtobufClient(s.URL(), Config{
+		GetToken: func(ConnectionTokenEvent) (string, error) {
+			return fmt.Sprintf("new %d", calls.Add(1)), nil
+		},
+	})
+	t.Cleanup(client.Close)
+	connected := make(chan struct{}, 1)
+	client.OnConnected(func(ConnectedEvent) { connected <- struct{}{} })
+	disconnected := make(chan DisconnectedEvent, 4)
+	client.OnDisconnected(func(e DisconnectedEvent) { disconnected <- e })
+	_ = client.Connect()
+	if e := waitCh(t, disconnected, "disconnected"); e.Code != 3500 {
+		t.Fatalf("disconnected with %d, expected 3500", e.Code)
+	}
+	_ = client.Connect()
+	select {
+	case <-connected:
+	case e := <-disconnected:
+		t.Fatalf("disconnected with %d %s: the refused token was sent again", e.Code, e.Reason)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timeout waiting to connect")
+	}
+}
+
+// The expired token isn't sent again, also when the handler of its error disconnects.
+func TestExpiredTokenIsReplacedAfterDisconnectInOnError(t *testing.T) {
+	s := NewFakeServer(t)
+	s.OnCommand = func(cmd *protocol.Command) *protocol.Reply {
+		if cmd.Connect != nil && cmd.Connect.Token == "expired" {
+			return &protocol.Reply{Id: cmd.Id, Error: &protocol.Error{Code: 109, Message: "token expired"}}
+		}
+		return nil
+	}
+	client := NewProtobufClient(s.URL(), Config{
+		Token:    "expired",
+		GetToken: func(ConnectionTokenEvent) (string, error) { return "new", nil },
+	})
+	t.Cleanup(client.Close)
+	connected := make(chan struct{}, 1)
+	client.OnConnected(func(ConnectedEvent) { connected <- struct{}{} })
+	disconnected := make(chan struct{}, 4)
+	client.OnDisconnected(func(DisconnectedEvent) { disconnected <- struct{}{} })
+	client.OnError(func(ErrorEvent) { _ = client.Disconnect() })
+	_ = client.Connect()
+	waitCh(t, disconnected, "disconnected")
+	_ = client.Connect()
+	select {
+	case <-connected:
+	case <-disconnected:
+		t.Fatal("the expired token was sent again")
+	case <-time.After(5 * time.Second):
+		t.Fatal("timeout waiting to connect")
+	}
+}
+
 func TestSetTokenFromOnErrorOfExpiredTokenConnects(t *testing.T) {
 	s := NewFakeServer(t)
 	s.OnCommand = func(cmd *protocol.Command) *protocol.Reply {

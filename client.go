@@ -105,9 +105,11 @@ type Client struct {
 	reconnectTimer  *time.Timer
 	refreshTimer    *time.Timer
 	refreshRequired bool
-	logCh           chan LogEntry
-	logCloseCh      chan struct{}
-	logCloseOnce    sync.Once
+	// The token of the last connect command.
+	sentToken    string
+	logCh        chan LogEntry
+	logCloseCh   chan struct{}
+	logCloseOnce sync.Once
 }
 
 // NewJsonClient initializes Client which uses JSON-based protocol internally.
@@ -298,6 +300,11 @@ func (c *Client) Disconnect() error {
 
 // Close closes Client and cleanups resources. Client is unusable after this. Use this
 // method if you don't need client anymore, otherwise look at Client.Disconnect.
+//
+// Close doesn't wait for event handlers. One may still run when it returns, and the
+// events of the close itself come after it. Messages and errors not delivered yet are
+// dropped. DisconnectedEvent is the last event: wait for it if you need all handlers to
+// be done. It doesn't come if the client was disconnected already.
 func (c *Client) Close() {
 	if c.isClosed() {
 		return
@@ -355,25 +362,19 @@ func (c *Client) NewSubscription(channel string, config ...SubscriptionConfig) (
 // RemoveSubscription removes Subscription from the internal client registry.
 // Make sure Subscription is in unsubscribed state before removing it.
 func (c *Client) RemoveSubscription(sub *Subscription) error {
+	// Subscribe changes the state with this lock held: it can't come between the
+	// check and the removal.
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if sub.State() != SubStateUnsubscribed {
 		return errors.New("subscription must be unsubscribed to be removed")
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	// Removing an already removed Subscription must not remove a newer one to
 	// the same channel.
 	if c.subs[sub.Channel] == sub {
 		delete(c.subs, sub.Channel)
 	}
 	return nil
-}
-
-// isRegistered reports whether sub is the Subscription registered for its
-// channel.
-func (c *Client) isRegistered(sub *Subscription) bool {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.subs[sub.Channel] == sub
 }
 
 // GetSubscription allows getting Subscription from the internal client registry.
@@ -554,6 +555,12 @@ func (c *Client) moveToDisconnectedIf(current func() bool, d *disconnect) bool {
 	}
 
 	prevState := c.state
+	if d.Code == disconnectInvalidToken && prevState == StateConnecting &&
+		c.config.GetToken != nil && c.token == c.sentToken {
+		// The server refused the token of the connect: a later Connect gets a new one
+		// instead of trying the same again, unless the application set one meanwhile.
+		c.token = ""
+	}
 	c.setStateLocked(StateDisconnected)
 	c.clearConnectedState()
 	c.resolveConnectFutures(ErrClientDisconnected)
@@ -746,7 +753,7 @@ func (c *Client) queueTransportErrorLocked(err error) chan struct{} {
 		return nil
 	}
 	handler := c.events.onError
-	return c.queueEvent(func() {
+	return c.queueData(func() {
 		handler(ErrorEvent{Error: TransportError{err}})
 	})
 }
@@ -927,24 +934,14 @@ func (c *Client) moveToClosed() {
 		}
 	}
 
-	c.mu.RLock()
-	disconnectedCh := c.disconnectedCh
-	queue := c.cbQueue
-	c.mu.RUnlock()
-	inHandler := queue != nil && queue.inDispatch()
-	// At this point connection close was issued, so we wait until the reader goroutine
-	// finishes its work, after that it's safe to close the callback queue. Not when
-	// Close is called from an event handler: the reader may wait for that handler.
-	if disconnectedCh != nil && !inHandler {
-		<-disconnectedCh
-	}
-
 	c.mu.Lock()
+	queue := c.cbQueue
 	c.disconnectedCh = nil
 	c.cbQueue = nil
 	c.mu.Unlock()
-	// Handlers still in the queue run before close returns (unless called from one
-	// of them). The lock isn't held meanwhile: they may call client methods.
+	// Handlers still in the queue run after this, the queue ends with the last of
+	// them. Close doesn't wait for them: a handler may wait for the goroutine that
+	// calls Close.
 	if queue != nil {
 		queue.close()
 	}
@@ -1113,7 +1110,7 @@ func (c *Client) runHandlerSync(fn func()) {
 	waitCh := make(chan struct{})
 	if !queue.push(func(delay time.Duration) {
 		defer close(waitCh)
-		fn()
+		c.runUnlessClosed(fn)
 	}) {
 		// The queue is closed and won't run fn.
 		return
@@ -1131,7 +1128,7 @@ func (c *Client) runHandlerSyncReentrant(fn func()) {
 	queue := c.cbQueue
 	c.mu.RUnlock()
 	if queue != nil && queue.inDispatch() {
-		c.runHandlerAsync(fn)
+		c.runHandlerAsync(func() { c.runUnlessClosed(fn) })
 		return
 	}
 	c.runHandlerSync(fn)
@@ -1147,6 +1144,20 @@ func (c *Client) runHandlerAsync(fn func()) {
 	queue.push(func(delay time.Duration) {
 		fn()
 	})
+}
+
+// runUnlessClosed drops what waited in the queue when the client was closed: after
+// Close only the state changes that led to it are reported.
+func (c *Client) runUnlessClosed(fn func()) {
+	if !c.isClosed() {
+		fn()
+	}
+}
+
+// queueData is queueEvent for an event that isn't a state change, such as a
+// publication or an error: it's dropped when the client is closed before it ran.
+func (c *Client) queueData(fn func()) chan struct{} {
+	return c.queueEvent(func() { c.runUnlessClosed(fn) })
 }
 
 // queueEvent queues fn, which reports a state change to the application, and
@@ -1236,22 +1247,27 @@ func (c *Client) handle(t transport, reply *protocol.Reply) {
 			c.mu.Unlock()
 			return
 		}
+		// The connection may end before the push is handled: each handler checks
+		// the generation again in the lock hold of its change.
+		generation := c.connGeneration.Load()
 		c.mu.Unlock()
-		c.handlePush(t, reply.Push)
+		c.handlePush(t, generation, reply.Push)
 	}
 }
 
-func (c *Client) handleMessage(msg *protocol.Message) error {
-	var handler MessageHandler
-	if c.events != nil && c.events.onMessage != nil {
-		handler = c.events.onMessage
-	}
-	if handler != nil {
-		event := MessageEvent{Data: msg.Data}
-		c.runHandlerSync(func() {
-			handler(event)
+func (c *Client) handleMessage(generation int64, msg *protocol.Message) error {
+	c.mu.Lock()
+	var done chan struct{}
+	// The connection may have ended since the push was read. Queued in this lock
+	// hold (see queueEvent).
+	if c.state == StateConnected && c.connGeneration.Load() == generation && c.events != nil && c.events.onMessage != nil {
+		handler := c.events.onMessage
+		done = c.queueData(func() {
+			handler(MessageEvent{Data: msg.Data})
 		})
 	}
+	c.mu.Unlock()
+	c.waitEvent(done)
 	return nil
 }
 
@@ -1270,7 +1286,7 @@ func (c *Client) updateSubscriptionPushID(sub *Subscription, oldID, newID int64)
 	}
 }
 
-func (c *Client) handlePush(t transport, push *protocol.Push) {
+func (c *Client) handlePush(t transport, generation int64, push *protocol.Push) {
 	channel := push.Channel
 	var sub *Subscription
 	var ok bool
@@ -1295,46 +1311,46 @@ func (c *Client) handlePush(t transport, push *protocol.Push) {
 	}
 	switch {
 	case push.Message != nil:
-		_ = c.handleMessage(push.Message)
+		_ = c.handleMessage(generation, push.Message)
 	case push.Unsubscribe != nil:
 		if !ok {
-			c.handleServerUnsub(channel, push.Unsubscribe)
+			c.handleServerUnsub(generation, channel, push.Unsubscribe)
 			return
 		}
-		sub.handleUnsubscribe(push.Unsubscribe)
+		sub.handleUnsubscribe(generation, push.Unsubscribe)
 	case push.Pub != nil:
 		if !ok {
 			if push.Id > 0 {
 				return // Compacted push with unknown ID (e.g. already unsubscribed) — drop.
 			}
-			c.handleServerPublication(channel, push.Pub)
+			c.handleServerPublication(generation, channel, push.Pub)
 			return
 		}
-		sub.handlePublication(push.Pub)
+		sub.handlePublication(generation, push.Pub)
 	case push.Join != nil:
 		if !ok {
 			if push.Id > 0 {
 				return // Compacted push with unknown ID — drop.
 			}
-			c.handleServerJoin(channel, push.Join)
+			c.handleServerJoin(generation, channel, push.Join)
 			return
 		}
-		sub.handleJoin(push.Join.Info)
+		sub.handleJoin(generation, push.Join.Info)
 	case push.Leave != nil:
 		if !ok {
 			if push.Id > 0 {
 				return // Compacted push with unknown ID — drop.
 			}
-			c.handleServerLeave(channel, push.Leave)
+			c.handleServerLeave(generation, channel, push.Leave)
 			return
 		}
-		sub.handleLeave(push.Leave.Info)
+		sub.handleLeave(generation, push.Leave.Info)
 	case push.Subscribe != nil:
 		if ok {
 			// Client-side subscription exists.
 			return
 		}
-		c.handleServerSub(channel, push.Subscribe)
+		c.handleServerSub(generation, channel, push.Subscribe)
 		return
 	case push.Disconnect != nil:
 		code := push.Disconnect.Code
@@ -1346,10 +1362,11 @@ func (c *Client) handlePush(t transport, push *protocol.Push) {
 	}
 }
 
-func (c *Client) handleServerPublication(channel string, pub *protocol.Publication) {
+func (c *Client) handleServerPublication(generation int64, channel string, pub *protocol.Publication) {
 	c.mu.Lock()
 	serverSub, ok := c.serverSubs[channel]
-	if !ok {
+	// The connection may have ended since the push was read.
+	if !ok || c.state != StateConnected || c.connGeneration.Load() != generation {
 		c.mu.Unlock()
 		return
 	}
@@ -1366,7 +1383,7 @@ func (c *Client) handleServerPublication(channel string, pub *protocol.Publicati
 	var done chan struct{}
 	if c.events != nil && c.events.onServerPublication != nil {
 		handler := c.events.onServerPublication
-		done = c.queueEvent(func() {
+		done = c.queueData(func() {
 			handler(ServerPublicationEvent{Channel: channel, Publication: pubFromProto(pub)})
 		})
 	}
@@ -1374,17 +1391,18 @@ func (c *Client) handleServerPublication(channel string, pub *protocol.Publicati
 	c.waitEvent(done)
 }
 
-func (c *Client) handleServerJoin(channel string, join *protocol.Join) {
+func (c *Client) handleServerJoin(generation int64, channel string, join *protocol.Join) {
 	c.mu.Lock()
 	_, ok := c.serverSubs[channel]
-	if !ok {
+	// The connection may have ended since the push was read.
+	if !ok || c.state != StateConnected || c.connGeneration.Load() != generation {
 		c.mu.Unlock()
 		return
 	}
 	var done chan struct{}
 	if c.events != nil && c.events.onServerJoin != nil {
 		handler := c.events.onServerJoin
-		done = c.queueEvent(func() {
+		done = c.queueData(func() {
 			handler(ServerJoinEvent{Channel: channel, ClientInfo: infoFromProto(join.Info)})
 		})
 	}
@@ -1392,17 +1410,18 @@ func (c *Client) handleServerJoin(channel string, join *protocol.Join) {
 	c.waitEvent(done)
 }
 
-func (c *Client) handleServerLeave(channel string, leave *protocol.Leave) {
+func (c *Client) handleServerLeave(generation int64, channel string, leave *protocol.Leave) {
 	c.mu.Lock()
 	_, ok := c.serverSubs[channel]
-	if !ok {
+	// The connection may have ended since the push was read.
+	if !ok || c.state != StateConnected || c.connGeneration.Load() != generation {
 		c.mu.Unlock()
 		return
 	}
 	var done chan struct{}
 	if c.events != nil && c.events.onServerLeave != nil {
 		handler := c.events.onServerLeave
-		done = c.queueEvent(func() {
+		done = c.queueData(func() {
 			handler(ServerLeaveEvent{Channel: channel, ClientInfo: infoFromProto(leave.Info)})
 		})
 	}
@@ -1410,10 +1429,11 @@ func (c *Client) handleServerLeave(channel string, leave *protocol.Leave) {
 	c.waitEvent(done)
 }
 
-func (c *Client) handleServerSub(channel string, sub *protocol.Subscribe) {
+func (c *Client) handleServerSub(generation int64, channel string, sub *protocol.Subscribe) {
 	c.mu.Lock()
 	_, ok := c.serverSubs[channel]
-	if ok {
+	// The connection may have ended since the push was read.
+	if ok || c.state != StateConnected || c.connGeneration.Load() != generation {
 		c.mu.Unlock()
 		return
 	}
@@ -1449,10 +1469,11 @@ func (c *Client) handleServerSub(channel string, sub *protocol.Subscribe) {
 	c.waitEvent(done)
 }
 
-func (c *Client) handleServerUnsub(channel string, _ *protocol.Unsubscribe) {
+func (c *Client) handleServerUnsub(generation int64, channel string, _ *protocol.Unsubscribe) {
 	c.mu.Lock()
 	_, ok := c.serverSubs[channel]
-	if !ok {
+	// The connection may have ended since the push was read.
+	if !ok || c.state != StateConnected || c.connGeneration.Load() != generation {
 		c.mu.Unlock()
 		return
 	}
@@ -1572,6 +1593,9 @@ func (c *Client) startReconnectingIf(current func() bool) error {
 				return nil
 			}
 			c.token = newToken
+			// The token is kept for the next attempts, also when this one fails before
+			// the server saw it.
+			c.refreshRequired = false
 			c.mu.Unlock()
 		}
 	}
@@ -1625,7 +1649,6 @@ func (c *Client) startReconnectingIf(current func() bool) error {
 	if t.reachedServer() {
 		c.transportReached = true
 	}
-	c.refreshRequired = false
 	// The token the connect command below carries, see the handling of a token
 	// expired error.
 	connectToken := c.token
@@ -1665,6 +1688,13 @@ func (c *Client) startReconnectingIf(current func() bool) error {
 			// is reported, because Connect may wait for it in an event handler, or
 			// with a lock held that the error handler needs.
 			connectErr = err
+			// Before the error is reported: its handler may disconnect, and a later
+			// Connect must not send the expired token again. Without GetToken only the
+			// application can replace it: a SetToken while this connect was pending
+			// already did, and one from the handler clears refreshRequired.
+			if isTokenExpiredError(err) && (c.config.GetToken != nil || c.token == connectToken) {
+				c.refreshRequired = true
+			}
 			c.attemptFailedLocked(t)
 			c.setTransportLocked(nil)
 			c.mu.Unlock()
@@ -1680,12 +1710,6 @@ func (c *Client) startReconnectingIf(current func() bool) error {
 						})
 					}
 					return
-				}
-				// Without GetToken only the application can replace the expired
-				// token. A SetToken while this connect was pending, e.g. from the
-				// OnError handler of this error, already did: connect with it.
-				if c.config.GetToken != nil || c.token == connectToken {
-					c.refreshRequired = true
 				}
 				c.scheduleReconnectLocked()
 				return
@@ -2184,6 +2208,7 @@ func (c *Client) sendConnect(t transport, fn func(*protocol.ConnectResult, error
 
 	req := &protocol.ConnectRequest{}
 	req.Token = c.token
+	c.sentToken = c.token
 	req.Name = c.config.Name
 	req.Version = c.config.Version
 	req.Data = c.data

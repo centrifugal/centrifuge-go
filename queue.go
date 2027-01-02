@@ -71,14 +71,10 @@ func (q *cbQueue) push(f func(duration time.Duration)) bool {
 
 // Close signals that async queue must be closed.
 // Queue won't accept any more callbacks after that – ignoring them if pushed.
-// It waits until the callbacks pushed before have run, except when called
-// from a callback, which would wait for itself.
+// The callbacks pushed before still run, close doesn't wait for them, see
+// waitClose.
 func (q *cbQueue) close() {
 	q.pushOrClose(nil, true)
-	if q.inDispatch() {
-		return
-	}
-	q.waitClose()
 }
 
 func (q *cbQueue) waitClose() {
