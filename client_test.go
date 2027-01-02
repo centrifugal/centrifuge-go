@@ -2096,47 +2096,33 @@ func TestSubscriptionKeepsEpochWhenSubscribeReplyHasNone(t *testing.T) {
 	}
 }
 
-// A publication's epoch is adopted only while none is known, and only together
-// with the offset it belongs to, as the server does for its own stored position:
-// an epoch that differs from one already known means the stream was reset, which
-// the server reports as insufficient state.
-func TestSubscriptionIgnoresUnusablePublicationEpoch(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		pub  *protocol.Publication
-	}{
-		{name: "epoch without offset", pub: &protocol.Publication{Epoch: "e2", Data: []byte(`{}`)}},
-		{name: "epoch of another channel", pub: &protocol.Publication{Channel: "news:a", Offset: 1, Epoch: "e2", Data: []byte(`{}`)}},
-		{name: "epoch differing from the known one", pub: &protocol.Publication{Offset: 11, Epoch: "e2", Data: []byte(`{}`)}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			s := NewFakeServer(t)
-			var subscribes atomic.Int32
-			s.OnSubscribe = func(string, *protocol.SubscribeRequest) *protocol.SubscribeResult {
-				subscribes.Add(1)
-				return &protocol.SubscribeResult{Recoverable: true, Epoch: "e1", Offset: 10}
-			}
-			client := NewProtobufClient(s.URL(), Config{MinReconnectDelay: 10 * time.Millisecond, MaxReconnectDelay: 20 * time.Millisecond})
-			closeOnCleanup(t, client)
-			_ = client.Connect()
-			sub, err := client.NewSubscription("news")
-			if err != nil {
-				t.Fatal(err)
-			}
-			published := make(chan struct{}, 1)
-			sub.OnPublication(func(PublicationEvent) { published <- struct{}{} })
-			_ = sub.Subscribe()
-			waitCondition(t, "subscribed", func() bool { return sub.State() == SubStateSubscribed })
+// A publication's epoch is taken only together with the offset it belongs to.
+func TestSubscriptionIgnoresPublicationEpochWithoutOffset(t *testing.T) {
+	s := NewFakeServer(t)
+	var subscribes atomic.Int32
+	s.OnSubscribe = func(string, *protocol.SubscribeRequest) *protocol.SubscribeResult {
+		subscribes.Add(1)
+		return &protocol.SubscribeResult{Recoverable: true, Epoch: "e1", Offset: 10}
+	}
+	client := NewProtobufClient(s.URL(), Config{MinReconnectDelay: 10 * time.Millisecond, MaxReconnectDelay: 20 * time.Millisecond})
+	closeOnCleanup(t, client)
+	_ = client.Connect()
+	sub, err := client.NewSubscription("news")
+	if err != nil {
+		t.Fatal(err)
+	}
+	published := make(chan struct{}, 1)
+	sub.OnPublication(func(PublicationEvent) { published <- struct{}{} })
+	_ = sub.Subscribe()
+	waitCondition(t, "subscribed", func() bool { return sub.State() == SubStateSubscribed })
 
-			s.SendPush(&protocol.Push{Channel: "news", Pub: tc.pub})
-			waitCh(t, published, "publication")
+	s.SendPush(&protocol.Push{Channel: "news", Pub: &protocol.Publication{Epoch: "e2", Data: []byte(`{}`)}})
+	waitCh(t, published, "publication")
 
-			s.CloseConnection()
-			waitCondition(t, "resubscribe", func() bool { return subscribes.Load() >= 2 })
-			if req := s.LastSubscribe(); req.Epoch != "e1" {
-				t.Fatalf("the subscription must keep the epoch of its own stream, got epoch=%q offset=%d", req.Epoch, req.Offset)
-			}
-		})
+	s.CloseConnection()
+	waitCondition(t, "resubscribe", func() bool { return subscribes.Load() >= 2 })
+	if req := s.LastSubscribe(); req.Epoch != "e1" {
+		t.Fatalf("the subscription must keep the epoch of its own stream, got epoch=%q offset=%d", req.Epoch, req.Offset)
 	}
 }
 

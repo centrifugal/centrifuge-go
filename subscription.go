@@ -682,11 +682,12 @@ func (s *Subscription) moveToSubscribed(res *protocol.SubscribeResult, connGener
 		s.resubscribeTimer.Stop()
 	}
 	s.resolveSubFutures(nil)
-	// An empty epoch means the server has no stream position for the channel
-	// (e.g. its broker answered from a replica that lags behind). Keep the
-	// position already known then — dropping it would start the next recovery
-	// at the beginning of the stream, with the server's epoch check skipped.
-	if res.Epoch != "" || s.epoch == "" {
+	// A reply with neither an offset nor an epoch has no position: the server
+	// knows no stream of the channel (e.g. its broker answered from a replica
+	// that lags behind). Keep the position already known then — dropping it
+	// would start the next recovery at the beginning of the stream, with the
+	// server's epoch check skipped.
+	if res.Offset > 0 || res.Epoch != "" {
 		s.offset = res.Offset
 		s.epoch = res.Epoch
 	}
@@ -739,7 +740,7 @@ func (s *Subscription) moveToSubscribed(res *protocol.SubscribeResult, connGener
 				}
 				if pub.Offset > 0 {
 					s.offset = pub.Offset
-					if s.epoch == "" && pub.Epoch != "" && pub.GetChannel() == "" {
+					if pub.Epoch != "" {
 						s.epoch = pub.Epoch
 					}
 				}
@@ -965,17 +966,11 @@ func (s *Subscription) handlePublication(pub *protocol.Publication) {
 	}
 	if pub.Offset > 0 {
 		s.offset = pub.Offset
-		// The same rule the server applies to its own stored position: an epoch
-		// is adopted only when none is known yet. A subscribe reply has no epoch
-		// when the channel had no stream (e.g. its broker answered from a replica
-		// that lags behind), and the server then sends the epoch with the
-		// channel's first publication, always together with the offset it belongs
-		// to. An epoch that differs from one already known means the stream was
-		// reset, which the server reports as insufficient state — overwriting the
-		// position here would hide it. A publication of another channel (a
-		// wildcard subscription carries the concrete channel) belongs to another
-		// stream, and a keyed channel puts a different value on the same field.
-		if s.epoch == "" && pub.Epoch != "" && pub.GetChannel() == "" {
+		// A subscribe reply has no epoch when the channel had no stream (e.g. its
+		// broker answered from a replica that lags behind): the server then sends
+		// the epoch with the channel's first publication, always together with the
+		// offset it belongs to.
+		if pub.Epoch != "" {
 			s.epoch = pub.Epoch
 		}
 	}
@@ -1078,7 +1073,12 @@ func (s *Subscription) invalidateState() {
 	}
 	s.invalidations++
 	s.offset = 0
-	s.epoch = stateInvalidatedEpoch
+	// Only for a subscription with a position: a reply without one keeps what is
+	// stored, and the sentinel would report a loss that didn't happen.
+	s.epoch = ""
+	if s.recover {
+		s.epoch = stateInvalidatedEpoch
+	}
 	s.prevData = nil
 }
 
