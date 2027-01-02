@@ -131,6 +131,7 @@ func newSubscription(c *Client, channel string, config ...SubscriptionConfig) *S
 		s.getState = cfg.GetState
 		if cfg.Since != nil {
 			s.recover = true
+			s.stateLoaded = true
 			s.offset = cfg.Since.Offset
 			s.epoch = cfg.Since.Epoch
 		}
@@ -151,12 +152,15 @@ type Subscription struct {
 
 	state SubState
 
-	events     *subscriptionEventHub
-	offset     uint64
-	epoch      string
-	recover    bool
-	subFutures map[uint64]subFuture
-	data       []byte
+	events  *subscriptionEventHub
+	offset  uint64
+	epoch   string
+	recover bool
+	// Since or GetState gave a position: GetState isn't called until the server
+	// refuses to recover from it.
+	stateLoaded bool
+	subFutures  map[uint64]subFuture
+	data        []byte
 
 	positioned  bool
 	recoverable bool
@@ -671,10 +675,9 @@ func (s *Subscription) moveToSubscribed(res *protocol.SubscribeResult, connGener
 	}
 	if res.Recoverable {
 		s.recover = true
-	} else if s.getState == nil {
+	} else {
 		// The channel has no recovery: don't ask for it again, or every
-		// resubscribe would report a failed one. With GetState the flag stays, it
-		// also says that the state was loaded.
+		// resubscribe would report a failed one.
 		s.recover = false
 	}
 	s.resubscribeAttempts = 0
@@ -878,6 +881,7 @@ func (s *Subscription) subscribeError(err error, attempt uint64, connGeneration 
 			return
 		}
 		s.recover = false
+		s.stateLoaded = false
 		s.offset = 0
 		s.epoch = ""
 		s.prevData = nil
@@ -1072,13 +1076,13 @@ func (s *Subscription) invalidateState() {
 		s.token = ""
 	}
 	s.invalidations++
-	s.offset = 0
 	// Only for a subscription with a position: a reply without one keeps what is
-	// stored, and the sentinel would report a loss that didn't happen.
-	s.epoch = ""
-	if s.recover {
+	// stored, and the sentinel would report a loss that didn't happen. A reply
+	// without recovery clears the recover flag, but leaves the position.
+	if s.recover || s.stateLoaded || s.offset > 0 || s.epoch != "" {
 		s.epoch = stateInvalidatedEpoch
 	}
+	s.offset = 0
 	s.prevData = nil
 }
 
@@ -1110,7 +1114,7 @@ func (s *Subscription) resubscribe() {
 	// reset due to unrecoverable position error 112). On normal reconnects
 	// with a valid saved position we skip GetState and let the server try
 	// recovery — GetState is only called again if recovery fails.
-	needGetState := s.getState != nil && !s.recover
+	needGetState := s.getState != nil && !s.stateLoaded
 	needToken := s.token == "" && s.getToken != nil
 	s.inflight.Store(true)
 	s.mu.Unlock()
@@ -1162,6 +1166,7 @@ func (s *Subscription) getStateAndResubscribe() {
 		return
 	}
 	s.recover = true
+	s.stateLoaded = true
 	s.offset = sp.Offset
 	s.epoch = sp.Epoch
 	s.mu.Unlock()
