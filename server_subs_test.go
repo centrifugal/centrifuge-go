@@ -25,7 +25,7 @@ func TestServerSubKeepsPositionServerDoesNotKnow(t *testing.T) {
 	}{
 		{name: "reply without an epoch", wantOffset: 1, wantEpoch: "e1"},
 		{name: "push without an offset", pub: &protocol.Publication{Epoch: "e2", Data: []byte(`{}`)}, wantOffset: 1, wantEpoch: "e1"},
-		{name: "push with a different epoch", pub: &protocol.Publication{Offset: 2, Epoch: "e2", Data: []byte(`{}`)}, wantOffset: 2, wantEpoch: "e1"},
+		{name: "push with a different epoch", pub: &protocol.Publication{Offset: 2, Epoch: "e2", Data: []byte(`{}`)}, wantOffset: 2, wantEpoch: "e2"},
 		{name: "connect reply publication without an offset", pub: &protocol.Publication{Epoch: "e2", Data: []byte(`{}`)}, inReply: true, wantOffset: 1, wantEpoch: "e1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -529,6 +529,98 @@ func TestServerSideSubscriptionRecoveryOnRealServer(t *testing.T) {
 	for i := range expected {
 		if received[i] != expected[i] {
 			t.Fatalf("publications out of order or duplicated: got %v, want %v", received, expected)
+		}
+	}
+}
+
+// The position a client recovers from after replies with and without one. A reply
+// with neither an offset nor an epoch has no position and keeps the one known. Any
+// other reply, and the epoch of a new stream, is taken.
+func TestPositionAfterReplies(t *testing.T) {
+	type position struct {
+		offset uint64
+		epoch  string
+	}
+	for _, tc := range []struct {
+		name   string
+		second position
+		pub    *protocol.Publication
+		want   position
+	}{
+		{name: "reply without a position", want: position{10, "e1"}},
+		{name: "reply with only an offset", second: position{offset: 5}, want: position{offset: 5}},
+		{name: "new stream", pub: &protocol.Publication{Offset: 1, Epoch: "e2", Data: []byte(`{}`)}, want: position{1, "e2"}},
+	} {
+		for _, serverSide := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, server-side %v", tc.name, serverSide), func(t *testing.T) {
+				server := NewFakeServer(t)
+				var replies atomic.Int32
+				next := func() *protocol.SubscribeResult {
+					var p position
+					switch replies.Add(1) {
+					case 1:
+						p = position{10, "e1"}
+					case 2:
+						p = tc.second
+					}
+					return &protocol.SubscribeResult{Recoverable: true, Offset: p.offset, Epoch: p.epoch}
+				}
+				if serverSide {
+					server.OnCommand = func(cmd *protocol.Command) *protocol.Reply {
+						if cmd.Connect == nil {
+							return nil
+						}
+						return &protocol.Reply{Id: cmd.Id, Connect: &protocol.ConnectResult{
+							Client: "fake-client", Subs: map[string]*protocol.SubscribeResult{"news": next()},
+						}}
+					}
+				} else {
+					server.OnSubscribe = func(string, *protocol.SubscribeRequest) *protocol.SubscribeResult { return next() }
+				}
+				client := NewProtobufClient(server.URL(), Config{
+					MinReconnectDelay: 10 * time.Millisecond,
+					MaxReconnectDelay: 20 * time.Millisecond,
+				})
+				t.Cleanup(client.Close)
+				subscribed := make(chan struct{}, 4)
+				published := make(chan struct{}, 4)
+				if serverSide {
+					client.OnSubscribed(func(ServerSubscribedEvent) { subscribed <- struct{}{} })
+					client.OnPublication(func(ServerPublicationEvent) { published <- struct{}{} })
+				} else {
+					sub, err := client.NewSubscription("news")
+					if err != nil {
+						t.Fatal(err)
+					}
+					sub.OnSubscribed(func(SubscribedEvent) { subscribed <- struct{}{} })
+					sub.OnPublication(func(PublicationEvent) { published <- struct{}{} })
+					_ = sub.Subscribe()
+				}
+				_ = client.Connect()
+				waitCh(t, subscribed, "first subscribed")
+				server.CloseConnection()
+				waitCh(t, subscribed, "second subscribed")
+				if tc.pub != nil {
+					server.SendPush(&protocol.Push{Channel: "news", Pub: tc.pub})
+					waitCh(t, published, "publication")
+				}
+				server.CloseConnection()
+				waitCh(t, subscribed, "third subscribed")
+
+				var asked []position
+				for _, cmd := range server.Received() {
+					req := cmd.Subscribe
+					if cmd.Connect != nil {
+						req = cmd.Connect.Subs["news"]
+					}
+					if req != nil && req.Recover {
+						asked = append(asked, position{req.Offset, req.Epoch})
+					}
+				}
+				if len(asked) != 2 || asked[0] != (position{10, "e1"}) || asked[1] != tc.want {
+					t.Fatalf("asked to recover from %v, expected {10 e1} and then %v", asked, tc.want)
+				}
+			})
 		}
 	}
 }

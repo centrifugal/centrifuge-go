@@ -1357,9 +1357,8 @@ func (c *Client) handleServerPublication(channel string, pub *protocol.Publicati
 		serverSub.Offset = pub.Offset
 		// The epoch of a channel that had no stream at subscribe time comes
 		// with its first publication, always together with the offset it
-		// belongs to, and is adopted only while none is known (see
-		// Subscription.handlePublication).
-		if serverSub.Epoch == "" && pub.Epoch != "" && pub.GetChannel() == "" {
+		// belongs to.
+		if pub.Epoch != "" {
 			serverSub.Epoch = pub.Epoch
 		}
 	}
@@ -1783,12 +1782,9 @@ func (c *Client) startReconnectingIf(current func() bool) error {
 			}
 			sub, ok := c.serverSubs[channel]
 			if ok {
-				// An empty epoch means the server has no stream position for the
-				// channel (e.g. its broker answered from a replica that lags
-				// behind). Keep the position already known then — dropping it
-				// would start the next recovery at the beginning of the stream,
-				// with the server's epoch check skipped.
-				if subRes.Epoch != "" || sub.Epoch == "" {
+				// A reply without a position keeps the one already known, as for
+				// client-side subscriptions (see Subscription.moveToSubscribed).
+				if subRes.Offset > 0 || subRes.Epoch != "" {
 					sub.Epoch = subRes.Epoch
 					if len(subRes.Publications) == 0 {
 						sub.Offset = subRes.Offset
@@ -1835,7 +1831,7 @@ func (c *Client) startReconnectingIf(current func() bool) error {
 						}
 						if pub.Offset > 0 {
 							sub.Offset = pub.Offset
-							if sub.Epoch == "" && pub.Epoch != "" && pub.GetChannel() == "" {
+							if pub.Epoch != "" {
 								sub.Epoch = pub.Epoch
 							}
 						}

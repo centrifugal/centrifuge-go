@@ -46,6 +46,32 @@ func TestInvalidateStateClearsTokenAndDeltaBase(t *testing.T) {
 	}
 }
 
+// A subscription without a position gets no sentinel: a reply without a position
+// would keep it, and the next recovery would report a loss that didn't happen.
+func TestInvalidatedStateWithoutPositionLeavesNoSentinel(t *testing.T) {
+	server := NewFakeServer(t)
+	server.OnSubscribe = func(string, *protocol.SubscribeRequest) *protocol.SubscribeResult {
+		return &protocol.SubscribeResult{Recoverable: true}
+	}
+	client := NewProtobufClient(server.URL(), Config{MinReconnectDelay: 10 * time.Millisecond, MaxReconnectDelay: 20 * time.Millisecond})
+	t.Cleanup(client.Close)
+	sub, err := client.NewSubscription("ch")
+	if err != nil {
+		t.Fatal(err)
+	}
+	subscribed := make(chan struct{}, 4)
+	sub.OnSubscribed(func(SubscribedEvent) { subscribed <- struct{}{} })
+	sub.invalidateState()
+	_ = sub.Subscribe()
+	_ = client.Connect()
+	waitCh(t, subscribed, "subscribed")
+	server.CloseConnection()
+	waitCh(t, subscribed, "subscribed again")
+	if req := server.LastSubscribe(); !req.Recover || req.Offset != 0 || req.Epoch != "" {
+		t.Fatalf("asked to recover with recover=%v offset=%d epoch=%q, expected an empty position", req.Recover, req.Offset, req.Epoch)
+	}
+}
+
 func TestInvalidateStateKeepsTokenWithoutGetToken(t *testing.T) {
 	server := NewFakeServer(t)
 	client := NewProtobufClient(server.URL(), Config{})
@@ -307,7 +333,7 @@ func invalidateWhilePending(t *testing.T, server *FakeServer, sub *Subscription,
 	waitCondition(t, "the state invalidation", func() bool {
 		sub.mu.Lock()
 		defer sub.mu.Unlock()
-		return sub.epoch == stateInvalidatedEpoch
+		return sub.invalidations > 0
 	})
 	release()
 }

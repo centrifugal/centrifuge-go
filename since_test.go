@@ -212,20 +212,56 @@ func TestSinceUnrecoverableCallsGetState(t *testing.T) {
 	expectRecoverFrom(t, <-requests, 9, "now")
 }
 
-// The flag that Since clears in a channel without recovery also says that the
-// state was loaded.
+// In a channel without recovery the state is loaded once, and the server isn't
+// asked to recover again.
 func TestGetStateIsNotRepeatedInChannelWithoutRecovery(t *testing.T) {
 	var calls atomic.Int64
 	server, _, next := fakeSince(t, SubscriptionConfig{
 		GetState: func(SubscriptionGetStateEvent) (StreamPosition, error) {
 			calls.Add(1)
-			return StreamPosition{}, nil
+			return StreamPosition{Offset: 3, Epoch: "e"}, nil
 		},
 	}, &protocol.SubscribeResult{})
-	next(1)
+	expectRecoverFrom(t, next(1), 3, "e")
 	server.CloseConnection()
-	next(2)
+	if req := next(2); req.Recover {
+		t.Fatalf("the server said there is no recovery, got %+v", req)
+	}
 	if calls.Load() != 1 {
 		t.Fatalf("GetState must be called once, got %d calls", calls.Load())
+	}
+}
+
+// A reply without recovery clears the recover flag. An invalidation after it must
+// not get lost: recovery enabled later would succeed although the state is outdated.
+func TestInvalidationInChannelWithoutRecoveryIsKept(t *testing.T) {
+	position := StreamPosition{Offset: 3, Epoch: "e"}
+	for name, config := range map[string]SubscriptionConfig{
+		"Since": {Since: &position},
+		"GetState": {GetState: func(SubscriptionGetStateEvent) (StreamPosition, error) {
+			return position, nil
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			result := &protocol.SubscribeResult{}
+			server, _, next := fakeSince(t, config, result)
+			expectRecoverFrom(t, next(1), 3, "e")
+			server.OnSubscribe = nextReplyRecoverable(server.OnSubscribe)
+			server.UnsubscribePush("ch", unsubscribedStateInvalidated, "state invalidated")
+			if req := next(2); req.Recover {
+				t.Fatalf("the server said there is no recovery, got %+v", req)
+			}
+			server.CloseConnection()
+			expectRecoverFrom(t, next(3), 0, stateInvalidatedEpoch)
+		})
+	}
+}
+
+// nextReplyRecoverable answers as a server whose channel got recovery meanwhile,
+// and that knows no stream of it.
+func nextReplyRecoverable(onSubscribe func(string, *protocol.SubscribeRequest) *protocol.SubscribeResult) func(string, *protocol.SubscribeRequest) *protocol.SubscribeResult {
+	return func(channel string, req *protocol.SubscribeRequest) *protocol.SubscribeResult {
+		onSubscribe(channel, req)
+		return &protocol.SubscribeResult{Recoverable: true}
 	}
 }
