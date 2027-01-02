@@ -1796,6 +1796,55 @@ func TestConnectFromHandlerWithDialErrorReported(t *testing.T) {
 	}
 }
 
+// The application may have a client-side subscription for the channel of a
+// server-side one. While it isn't subscribed the channel's events belong to the
+// server-side one.
+func TestServerSideSubscriptionBesideUnsubscribedOwn(t *testing.T) {
+	for _, how := range []string{"connect", "push"} {
+		t.Run(how, func(t *testing.T) {
+			s := NewFakeServer(t)
+			if how == "connect" {
+				s.ConnectResult = &protocol.ConnectResult{
+					Client: "fake-client",
+					Subs:   map[string]*protocol.SubscribeResult{"news": {}},
+				}
+			}
+			client := NewProtobufClient(s.URL(), Config{})
+			t.Cleanup(client.Close)
+			events := make(chan string, 16)
+			client.OnConnected(func(ConnectedEvent) { events <- "connected" })
+			client.OnSubscribed(func(e ServerSubscribedEvent) { events <- "subscribed " + e.Channel })
+			client.OnPublication(func(e ServerPublicationEvent) { events <- "publication " + string(e.Data) })
+			client.OnJoin(func(e ServerJoinEvent) { events <- "join " + e.Client })
+			client.OnLeave(func(e ServerLeaveEvent) { events <- "leave " + e.Client })
+			client.OnUnsubscribed(func(e ServerUnsubscribedEvent) { events <- "unsubscribed " + e.Channel })
+			if _, err := client.NewSubscription("news"); err != nil {
+				t.Fatal(err)
+			}
+			_ = client.Connect()
+			expect := func(want string) {
+				t.Helper()
+				if e := waitCh(t, events, want); e != want {
+					t.Fatalf("got %q, expected %q", e, want)
+				}
+			}
+			expect("connected")
+			if how == "push" {
+				s.SendPush(&protocol.Push{Channel: "news", Subscribe: &protocol.Subscribe{}})
+			}
+			expect("subscribed news")
+			s.PublishChannel("news", []byte("1"))
+			expect("publication 1")
+			s.SendPush(&protocol.Push{Channel: "news", Join: &protocol.Join{Info: &protocol.ClientInfo{Client: "c"}}})
+			expect("join c")
+			s.SendPush(&protocol.Push{Channel: "news", Leave: &protocol.Leave{Info: &protocol.ClientInfo{Client: "c"}}})
+			expect("leave c")
+			s.UnsubscribePush("news", 2000, "by server")
+			expect("unsubscribed news")
+		})
+	}
+}
+
 // A subscribe that waits for a retry goes on waiting when the server's unsubscribe
 // of the earlier subscription arrives.
 func TestLateServerUnsubscribeKeepsRetryDelay(t *testing.T) {
