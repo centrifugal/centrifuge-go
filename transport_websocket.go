@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -26,7 +27,7 @@ func extractDisconnectWebsocket(err error) *disconnect {
 			} else {
 				code := uint32(closeErr.Code)
 				reason := closeErr.Text
-				reconnect := code < 3500 || code >= 5000 || (code >= 4000 && code < 4500)
+				reconnect := reconnectAfter(code)
 				if code < 3000 {
 					switch code {
 					case websocket.CloseMessageTooBig:
@@ -148,6 +149,15 @@ func (t *websocketTransport) Close() error {
 	return t.conn.Close()
 }
 
+// The connection is open once the transport is created.
+func (t *websocketTransport) waitOpen() error { return nil }
+
+func (t *websocketTransport) reachedServer() bool { return true }
+
+func (t *websocketTransport) worksBothWays() bool { return true }
+
+func (t *websocketTransport) transportType() TransportType { return TransportWebsocket }
+
 func (t *websocketTransport) reader() {
 	defer func() { _ = t.Close() }()
 	defer close(t.replyCh)
@@ -169,7 +179,7 @@ func (t *websocketTransport) reader() {
 					if err == io.EOF {
 						break loop
 					}
-					t.disconnect = &disconnect{Code: disconnectBadProtocol, Reason: "decode error", Reconnect: false}
+					t.disconnect = badData("decode error", fmt.Errorf("decode error: %w", err))
 					return
 				}
 				select {
@@ -196,6 +206,9 @@ func (t *websocketTransport) Write(cmd *protocol.Command, timeout time.Duration)
 func (t *websocketTransport) writeData(data []byte, timeout time.Duration) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.closed {
+		return errTransportClosed
+	}
 	if timeout > 0 {
 		_ = t.conn.SetWriteDeadline(time.Now().Add(timeout))
 	}
@@ -208,6 +221,10 @@ func (t *websocketTransport) writeData(data []byte, timeout time.Duration) error
 	}
 	if timeout > 0 {
 		_ = t.conn.SetWriteDeadline(time.Time{})
+	}
+	if errors.Is(err, websocket.ErrCloseSent) {
+		// The server closed the connection, the reader has its code.
+		return errTransportClosed
 	}
 	return err
 }

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/rand"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -40,6 +41,14 @@ type Client struct {
 	mu        sync.RWMutex
 	endpoints []string
 	round     int
+	// transportIndex is the transport to connect with: 0 is the main endpoint, i
+	// is config.Fallbacks[i-1]. It stays once transportReached, i.e. when the
+	// server was reached over it. nextTransportNow says that the next attempt is
+	// with a transport not tried yet, so it needs no delay. Guarded by mu.
+	transportIndex   int
+	transportReached bool
+	triedAll         bool
+	nextTransportNow bool
 	// connectAttempt identifies the connect attempt in progress. It changes
 	// when a new attempt starts, when the transport of the attempt closes and
 	// when the client disconnects, so a superseded attempt stops at its next
@@ -79,6 +88,10 @@ type Client struct {
 	requests          map[uint32]request
 	receive           chan []byte
 	reconnectAttempts int
+	// badDataAttempts counts connections in a row that ended with data that
+	// can't be decoded, see countBadDataLocked.
+	badDataAttempts   int
+	connectedAt       time.Time
 	reconnectStrategy reconnectStrategy
 	events            *eventHub
 	sendPong          bool
@@ -100,8 +113,9 @@ type Client struct {
 // NewJsonClient initializes Client which uses JSON-based protocol internally.
 // After client initialized call Client.Connect method. Use Client.NewSubscription to
 // create Subscription objects.
-// The provided endpoint must be a valid URL with ws:// or wss:// scheme – otherwise
-// NewJsonClient will panic.
+// The provided endpoint must be a valid URL with ws:// or wss:// scheme, which means
+// WebSocket, or with http:// or https:// scheme, which means HTTP streaming –
+// otherwise NewJsonClient will panic. See Config.Fallbacks for other transports to try.
 func NewJsonClient(endpoint string, config Config) *Client {
 	return newClient(endpoint, false, config)
 }
@@ -109,8 +123,9 @@ func NewJsonClient(endpoint string, config Config) *Client {
 // NewProtobufClient initializes Client which uses Protobuf-based protocol internally.
 // After client initialized call Client.Connect method. Use Client.NewSubscription to
 // create Subscription objects.
-// The provided endpoint must be a valid URL with ws:// or wss:// scheme – otherwise
-// NewProtobufClient will panic.
+// The provided endpoint must be a valid URL with ws:// or wss:// scheme, which means
+// WebSocket, or with http:// or https:// scheme, which means HTTP streaming –
+// otherwise NewProtobufClient will panic. See Config.Fallbacks for other transports to try.
 func NewProtobufClient(endpoint string, config Config) *Client {
 	return newClient(endpoint, true, config)
 }
@@ -198,9 +213,21 @@ func newClient(endpoint string, isProtobuf bool, config Config) *Client {
 		endpoints[i], endpoints[j] = endpoints[j], endpoints[i]
 	})
 	for _, e := range endpoints {
-		if !strings.HasPrefix(e, "ws") {
+		if !strings.HasPrefix(e, "ws") && !isHTTPEndpoint(e) {
 			panic(fmt.Sprintf("unsupported connection endpoint: %s", e))
 		}
+	}
+	for _, f := range config.Fallbacks {
+		switch {
+		case f.Transport == TransportWebsocket && (strings.HasPrefix(f.Endpoint, "ws://") || strings.HasPrefix(f.Endpoint, "wss://")):
+		case f.Transport == TransportHTTPStream && isHTTPEndpoint(f.Endpoint):
+		default:
+			panic(fmt.Sprintf("unsupported fallback: transport %q with endpoint %s", f.Transport, f.Endpoint))
+		}
+	}
+	config.Fallbacks = append([]TransportEndpoint(nil), config.Fallbacks...)
+	if config.EmulationEndpoint != "" && !isHTTPEndpoint(config.EmulationEndpoint) {
+		panic(fmt.Sprintf("unsupported emulation endpoint: %s", config.EmulationEndpoint))
 	}
 
 	protocolType := protocol.TypeJSON
@@ -240,9 +267,21 @@ func newClient(endpoint string, isProtobuf bool, config Config) *Client {
 	return client
 }
 
+func isHTTPEndpoint(endpoint string) bool {
+	u, err := url.Parse(endpoint)
+	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""
+}
+
 // Connect dials to server and sends connect message. Will return an error if first
 // dial with a server failed. In case of failure client will automatically reconnect.
 // To temporary disconnect from a server call Client.Disconnect.
+//
+// Over HTTP streaming it waits until the server accepts the request, up to
+// Config.ReadTimeout.
+//
+// With Config.Fallbacks Connect doesn't wait: the client connects in the
+// background, and failures are only reported to the handler set with
+// Client.OnError. The only error then is ErrClientClosed.
 func (c *Client) Connect() error {
 	return c.startConnecting()
 }
@@ -356,7 +395,9 @@ func (c *Client) Subscriptions() map[string]*Subscription {
 	return subs
 }
 
-// Send message to server without waiting for response.
+// Send message to server without waiting for response. Over HTTP streaming a
+// message is sent after Send returned: a Disconnect or Close right after it can
+// drop the message.
 // Message handler must be registered on server.
 func (c *Client) Send(ctx context.Context, data []byte) error {
 	if c.isClosed() {
@@ -486,21 +527,21 @@ func (c *Client) sendRPC(ctx context.Context, method string, data []byte, fn fun
 }
 
 func (c *Client) moveToDisconnected(code uint32, reason string) {
-	c.moveToDisconnectedIf(nil, code, reason)
+	c.moveToDisconnectedIf(nil, &disconnect{Code: code, Reason: reason})
 }
 
 // moveToDisconnectedFrom is moveToDisconnected for a disconnect reported for
 // transport t (nil when not tied to a transport). It does nothing when t is no
 // longer the client's current transport.
-func (c *Client) moveToDisconnectedFrom(t transport, code uint32, reason string) {
-	c.moveToDisconnectedIf(func() bool { return t == nil || c.transport == t }, code, reason)
+func (c *Client) moveToDisconnectedFrom(t transport, d *disconnect) {
+	c.moveToDisconnectedIf(func() bool { return t == nil || c.transport == t }, d)
 }
 
 // moveToDisconnectedIf is moveToDisconnected when current (nil means always),
 // checked in the same lock hold, reports true: a disconnect decided by a
 // connect attempt or a refresh superseded meanwhile must not end a newer
-// connection.
-func (c *Client) moveToDisconnectedIf(current func() bool, code uint32, reason string) bool {
+// connection. The error in d, if any, is reported before the disconnect.
+func (c *Client) moveToDisconnectedIf(current func() bool, d *disconnect) bool {
 	c.mu.Lock()
 	if c.state == StateDisconnected || c.state == StateClosed || (current != nil && !current()) {
 		c.mu.Unlock()
@@ -545,13 +586,14 @@ func (c *Client) moveToDisconnectedIf(current func() bool, code uint32, reason s
 		}
 	}
 
+	c.queueTransportErrorLocked(d.Err)
 	var handler DisconnectHandler
 	if c.events != nil && c.events.onDisconnected != nil {
 		handler = c.events.onDisconnected
 	}
 	if handler != nil {
 		c.queueEvent(func() {
-			event := DisconnectedEvent{Code: code, Reason: reason}
+			event := DisconnectedEvent{Code: d.Code, Reason: d.Reason}
 			handler(event)
 		})
 	}
@@ -563,7 +605,8 @@ func (c *Client) moveToDisconnectedIf(current func() bool, code uint32, reason s
 // for transport t (nil when not tied to a transport). It does nothing when t is
 // no longer the client's current transport. When t belongs to the connect attempt
 // in progress, the attempt is retried right away: its connect reply won't come.
-func (c *Client) moveToConnectingFrom(t transport, code uint32, reason string) {
+func (c *Client) moveToConnectingFrom(t transport, d *disconnect) {
+	code, reason := d.Code, d.Reason
 	if c.logLevelEnabled(LogLevelDebug) {
 		c.log(LogLevelDebug, "moving client to connecting state", map[string]string{
 			"code":   strconv.Itoa(int(code)),
@@ -580,9 +623,22 @@ func (c *Client) moveToConnectingFrom(t transport, code uint32, reason string) {
 			c.log(LogLevelDebug, "transport closed while connecting, retry", nil)
 		}
 		c.connectAttempt++
+		c.attemptFailedLocked(t)
 		c.setTransportLocked(nil)
 		_ = t.Close()
 		c.clearConnectedState()
+		if d.Err != nil {
+			// Reported once the attempt is over: its timeout can't fire while
+			// the handler runs, and report the same failure again.
+			attempt := c.connectAttempt
+			c.mu.Unlock()
+			c.handleError(TransportError{d.Err})
+			c.mu.Lock()
+			if !c.isCurrentAttemptLocked(attempt) {
+				c.mu.Unlock()
+				return
+			}
+		}
 		c.scheduleReconnectLocked()
 		c.mu.Unlock()
 		return
@@ -600,6 +656,10 @@ func (c *Client) moveToConnectingFrom(t transport, code uint32, reason string) {
 		if c.logLevelEnabled(LogLevelDebug) {
 			c.log(LogLevelDebug, "closing non-nil transport", nil)
 		}
+		if c.transport.worksBothWays() {
+			c.reconnectAttempts = 0
+		}
+		c.countBadDataLocked(d)
 		_ = c.transport.Close()
 		c.setTransportLocked(nil)
 	}
@@ -632,7 +692,7 @@ func (c *Client) moveToConnectingFrom(t transport, code uint32, reason string) {
 		serverSubsToUnsubscribe = append(serverSubsToUnsubscribe, ch)
 	}
 
-	var last chan struct{}
+	last := c.queueTransportErrorLocked(d.Err)
 	var serverSubscribingHandler ServerSubscribingHandler
 	if c.events != nil && c.events.onServerSubscribing != nil {
 		serverSubscribingHandler = c.events.onServerSubscribing
@@ -679,8 +739,106 @@ func (c *Client) moveToConnectingFrom(t transport, code uint32, reason string) {
 	c.mu.Unlock()
 }
 
+// queueTransportErrorLocked queues the report of err, if there is one, in the
+// lock hold of the state change it caused, see queueEvent.
+func (c *Client) queueTransportErrorLocked(err error) chan struct{} {
+	if err == nil || c.events == nil || c.events.onError == nil {
+		return nil
+	}
+	handler := c.events.onError
+	return c.queueEvent(func() {
+		handler(ErrorEvent{Error: TransportError{err}})
+	})
+}
+
+// countBadDataLocked makes the reconnect delay grow while connections keep ending
+// with data that can't be decoded: a faulty server can send it after every
+// connect, which alone starts the delay from the minimum. Called when an
+// established connection ends.
+func (c *Client) countBadDataLocked(d *disconnect) {
+	maxDelay := c.config.MaxReconnectDelay
+	if maxDelay == 0 {
+		maxDelay = defaultMaxReconnectDelay
+	}
+	if !d.BadData || time.Since(c.connectedAt) > maxDelay {
+		c.badDataAttempts = 0
+	}
+	if d.BadData {
+		c.reconnectAttempts = max(c.reconnectAttempts, c.badDataAttempts)
+		c.badDataAttempts++
+	}
+}
+
+// attemptFailedLocked is called once for each attempt to connect that failed,
+// before the next one is scheduled, with its transport (nil when it could not be
+// created). It moves the client to the next transport if this one has not reached
+// the server.
+func (c *Client) attemptFailedLocked(t transport) {
+	if len(c.config.Fallbacks) == 0 {
+		return
+	}
+	if t != nil && t.reachedServer() {
+		c.transportReached = true
+	}
+	if c.transportReached {
+		return
+	}
+	c.transportIndex = (c.transportIndex + 1) % (len(c.config.Fallbacks) + 1)
+	if c.transportIndex == 0 {
+		c.triedAll = true
+	}
+	c.nextTransportNow = !c.triedAll
+}
+
+// transportEndpointLocked returns what to connect with in the given round.
+func (c *Client) transportEndpointLocked(round int) TransportEndpoint {
+	if c.transportIndex > 0 {
+		return c.config.Fallbacks[c.transportIndex-1]
+	}
+	endpoint := c.endpoints[round%len(c.endpoints)]
+	if isHTTPEndpoint(endpoint) {
+		return TransportEndpoint{Transport: TransportHTTPStream, Endpoint: endpoint}
+	}
+	return TransportEndpoint{Transport: TransportWebsocket, Endpoint: endpoint}
+}
+
+func (c *Client) newTransport(e TransportEndpoint) (transport, error) {
+	if e.Transport == TransportHTTPStream {
+		emulationEndpoint := c.config.EmulationEndpoint
+		if emulationEndpoint == "" {
+			u, err := url.Parse(e.Endpoint)
+			if err != nil {
+				return nil, err
+			}
+			emulationEndpoint = (&url.URL{Scheme: u.Scheme, User: u.User, Host: u.Host, Path: "/emulation"}).String()
+		}
+		return newHTTPStreamTransport(e.Endpoint, emulationEndpoint, c.protocolType, httpStreamConfig{
+			Proxy:            c.config.Proxy,
+			NetDialContext:   c.config.NetDialContext,
+			TLSConfig:        c.config.TLSConfig,
+			HandshakeTimeout: c.config.HandshakeTimeout,
+			RequestTimeout:   c.config.ReadTimeout,
+			CookieJar:        c.config.CookieJar,
+			Header:           c.config.Header,
+		}), nil
+	}
+	return newWebsocketTransport(e.Endpoint, c.protocolType, websocketConfig{
+		Proxy:             c.config.Proxy,
+		NetDialContext:    c.config.NetDialContext,
+		TLSConfig:         c.config.TLSConfig,
+		HandshakeTimeout:  c.config.HandshakeTimeout,
+		EnableCompression: c.config.EnableCompression,
+		CookieJar:         c.config.CookieJar,
+		Header:            c.config.Header,
+	})
+}
+
 func (c *Client) scheduleReconnectLocked() {
-	c.reconnectAttempts++
+	nextTransportNow := c.nextTransportNow
+	c.nextTransportNow = false
+	if !nextTransportNow {
+		c.reconnectAttempts++
+	}
 	if c.reconnectTimer != nil {
 		if c.logLevelEnabled(LogLevelDebug) {
 			c.log(LogLevelDebug, "stopping previous reconnect timer", nil)
@@ -688,7 +846,10 @@ func (c *Client) scheduleReconnectLocked() {
 		c.reconnectTimer.Stop()
 		c.reconnectTimer = nil
 	}
-	reconnectDelay := c.getReconnectDelay()
+	var reconnectDelay time.Duration
+	if !nextTransportNow {
+		reconnectDelay = c.getReconnectDelay()
+	}
 	if c.logLevelEnabled(LogLevelDebug) {
 		c.log(LogLevelDebug, "reconnect with delay", map[string]string{
 			"delay": reconnectDelay.String(),
@@ -903,9 +1064,9 @@ func (c *Client) handleTransportDisconnect(t transport, d *disconnect) {
 		c.invalidateConnectionState()
 	}
 	if d.Reconnect {
-		c.moveToConnectingFrom(t, d.Code, d.Reason)
+		c.moveToConnectingFrom(t, d)
 	} else {
-		c.moveToDisconnectedFrom(t, d.Code, d.Reason)
+		c.moveToDisconnectedFrom(t, d)
 	}
 }
 
@@ -1031,10 +1192,16 @@ func (c *Client) handle(t transport, reply *protocol.Reply) {
 		if ok && req.cb != nil {
 			if reply.Error == nil && malformedReply(req.result, reply) {
 				// The callback would dereference what's missing: end the
-				// connection as for a frame that can't be decoded, and fail the
-				// call.
-				c.moveToDisconnectedFrom(t, disconnectBadProtocol, "malformed reply")
-				req.cb(nil, ErrClientDisconnected)
+				// connection as for a frame that can't be decoded. The request is
+				// put back, so that the call fails with all others, before the
+				// event handlers run: a handler may need a lock that the caller
+				// holds.
+				c.addRequest(reply.Id, req.result, req.cb)
+				c.handleTransportDisconnect(t, badData("malformed reply", errors.New("malformed reply")))
+				if req, ok := c.popRequest(reply.Id); ok {
+					// The transport isn't the current one anymore.
+					req.cb(nil, ErrClientDisconnected)
+				}
 				return
 			}
 			req.cb(reply, nil)
@@ -1171,7 +1338,7 @@ func (c *Client) handlePush(t transport, push *protocol.Push) {
 		return
 	case push.Disconnect != nil:
 		code := push.Disconnect.Code
-		reconnect := code < 3500 || code >= 5000 || (code >= 4000 && code < 4500)
+		reconnect := reconnectAfter(code)
 		// Tied to the transport the push came on, like a close of that
 		// transport: it must not end a newer connection.
 		c.handleTransportDisconnect(t, &disconnect{Code: code, Reason: push.Disconnect.Reason, Reconnect: reconnect})
@@ -1366,7 +1533,7 @@ func (c *Client) startReconnectingIf(current func() bool) error {
 				// and the attempt connects with that token below.
 				disconnected := c.moveToDisconnectedIf(func() bool {
 					return c.isCurrentAttemptLocked(attempt) && (getTokenFunc != nil || c.refreshRequired)
-				}, disconnectedUnauthorized, "unauthorized")
+				}, &disconnect{Code: disconnectedUnauthorized, Reason: "unauthorized"})
 				if disconnected || getTokenFunc != nil {
 					return nil
 				}
@@ -1410,21 +1577,15 @@ func (c *Client) startReconnectingIf(current func() bool) error {
 		}
 	}
 
-	wsConfig := websocketConfig{
-		Proxy:             c.config.Proxy,
-		NetDialContext:    c.config.NetDialContext,
-		TLSConfig:         c.config.TLSConfig,
-		HandshakeTimeout:  c.config.HandshakeTimeout,
-		EnableCompression: c.config.EnableCompression,
-		CookieJar:         c.config.CookieJar,
-		Header:            c.config.Header,
-	}
-
-	u := c.endpoints[round%len(c.endpoints)]
+	c.mu.Lock()
+	endpoint := c.transportEndpointLocked(round)
+	c.mu.Unlock()
 	if c.logLevelEnabled(LogLevelDebug) {
-		c.log(LogLevelDebug, "creating new transport", nil)
+		c.log(LogLevelDebug, "creating new transport", map[string]string{
+			"transport": string(endpoint.Transport),
+		})
 	}
-	t, err := newWebsocketTransport(u, c.protocolType, wsConfig)
+	t, err := c.newTransport(endpoint)
 	if err != nil {
 		if c.logLevelEnabled(LogLevelDebug) {
 			c.log(LogLevelDebug, "error creating new transport", map[string]string{
@@ -1442,6 +1603,7 @@ func (c *Client) startReconnectingIf(current func() bool) error {
 			c.mu.Unlock()
 			return nil
 		}
+		c.attemptFailedLocked(nil)
 		c.scheduleReconnectLocked()
 		c.mu.Unlock()
 		return err
@@ -1461,6 +1623,9 @@ func (c *Client) startReconnectingIf(current func() bool) error {
 		c.mu.Unlock()
 		return nil
 	}
+	if t.reachedServer() {
+		c.transportReached = true
+	}
 	c.refreshRequired = false
 	// The token the connect command below carries, see the handling of a token
 	// expired error.
@@ -1473,6 +1638,8 @@ func (c *Client) startReconnectingIf(current func() bool) error {
 	if c.logLevelEnabled(LogLevelDebug) {
 		c.log(LogLevelDebug, "started reader loop, sending connect frame", nil)
 	}
+	// Why the attempt failed after the connect command was sent. Guarded by mu.
+	var connectErr error
 	err = c.sendConnect(t, func(res *protocol.ConnectResult, err error) {
 		if c.logLevelEnabled(LogLevelDebug) {
 			c.log(LogLevelDebug, "connect result received", nil)
@@ -1488,25 +1655,22 @@ func (c *Client) startReconnectingIf(current func() bool) error {
 			_ = t.Close()
 			return
 		}
-		c.mu.Unlock()
 		if err != nil {
 			if c.logLevelEnabled(LogLevelDebug) {
 				c.log(LogLevelDebug, "connect error", map[string]string{
 					"error": err.Error(),
 				})
 			}
-			c.handleError(ConnectError{err})
-			c.mu.Lock()
-			if !c.isCurrentAttemptLocked(attempt) {
-				c.mu.Unlock()
-				_ = t.Close()
-				return
-			}
 			// The transport of this attempt won't be used: its close must not be
-			// handled as a disconnect of the client.
+			// handled as a disconnect of the client. It's closed before the error
+			// is reported, because Connect may wait for it in an event handler, or
+			// with a lock held that the error handler needs.
+			connectErr = err
+			c.attemptFailedLocked(t)
 			c.setTransportLocked(nil)
 			c.mu.Unlock()
 			_ = t.Close()
+			c.handleError(ConnectError{err})
 			if isTokenExpiredError(err) {
 				c.mu.Lock()
 				defer c.mu.Unlock()
@@ -1537,7 +1701,7 @@ func (c *Client) startReconnectingIf(current func() bool) error {
 					}
 					// Closing the transport above can take up to a second: a
 					// Disconnect and Connect meanwhile start a newer attempt.
-					c.moveToDisconnectedIf(func() bool { return c.isCurrentAttemptLocked(attempt) }, serverError.Code, serverError.Message)
+					c.moveToDisconnectedIf(func() bool { return c.isCurrentAttemptLocked(attempt) }, &disconnect{Code: serverError.Code, Reason: serverError.Message})
 				} else {
 					// Should not happen, but just in case.
 					if c.logLevelEnabled(LogLevelDebug) {
@@ -1562,23 +1726,14 @@ func (c *Client) startReconnectingIf(current func() bool) error {
 				return
 			}
 		}
-		c.mu.Lock()
-		if !c.isCurrentAttemptLocked(attempt) {
-			if c.logLevelEnabled(LogLevelDebug) {
-				c.log(LogLevelDebug, "connect attempt is not current anymore, no need to continue", map[string]string{
-					"state": string(c.state),
-				})
-			}
-			_ = t.Close()
-			c.mu.Unlock()
-			return
-		}
 		if c.logLevelEnabled(LogLevelDebug) {
 			c.log(LogLevelDebug, "connect ok, move to connected", map[string]string{
 				"client_id": res.Client,
 			})
 		}
 		c.setStateLocked(StateConnected)
+		c.connectedAt = time.Now()
+		c.transportReached = true
 
 		if res.Expires {
 			c.scheduleRefreshLocked(time.Duration(res.Ttl) * time.Second)
@@ -1591,9 +1746,10 @@ func (c *Client) startReconnectingIf(current func() bool) error {
 		if c.events != nil && c.events.onConnected != nil {
 			handler := c.events.onConnected
 			ev := ConnectedEvent{
-				ClientID: res.Client,
-				Version:  res.Version,
-				Data:     res.Data,
+				ClientID:  res.Client,
+				Version:   res.Version,
+				Data:      res.Data,
+				Transport: t.transportType(),
 			}
 			connected = c.queueEvent(func() {
 				handler(ev)
@@ -1728,10 +1884,13 @@ func (c *Client) startReconnectingIf(current func() bool) error {
 
 		c.mu.Lock()
 		defer c.mu.Unlock()
-		// Successfully connected – can reset reconnect attempts.
-		c.reconnectAttempts = 0
-		if c.logLevelEnabled(LogLevelDebug) {
-			c.log(LogLevelDebug, "reset reconnect attempts counter", nil)
+		// Successfully connected – can reset reconnect attempts. Over HTTP
+		// streaming only when the connection ends, if commands got through too.
+		if t.worksBothWays() {
+			c.reconnectAttempts = 0
+			if c.logLevelEnabled(LogLevelDebug) {
+				c.log(LogLevelDebug, "reset reconnect attempts counter", nil)
+			}
 		}
 
 		if c.state != StateConnected || c.connectAttempt != attempt {
@@ -1764,6 +1923,7 @@ func (c *Client) startReconnectingIf(current func() bool) error {
 			})
 		}
 		_ = t.Close()
+		c.attemptFailedLocked(t)
 		c.scheduleReconnectLocked()
 	} else {
 		// Only now other commands may use the transport: the server closes a
@@ -1777,6 +1937,16 @@ func (c *Client) startReconnectingIf(current func() bool) error {
 	c.mu.Unlock()
 	if err != nil {
 		c.handleError(ConnectError{err})
+		return err
+	}
+	// Failures are handled elsewhere, this only returns them from Connect.
+	err = t.waitOpen()
+	if errors.Is(err, errTransportClosed) {
+		// The client closed it: nil after a Disconnect, as when that comes
+		// during a dial.
+		c.mu.Lock()
+		err = connectErr
+		c.mu.Unlock()
 	}
 	return err
 }
@@ -1795,6 +1965,13 @@ func (c *Client) startConnecting() error {
 		c.closeCh = make(chan struct{})
 	}
 	c.setStateLocked(StateConnecting)
+	// The network may be another one now: start from the main endpoint.
+	c.transportIndex = 0
+	c.transportReached = false
+	c.triedAll = false
+	c.nextTransportNow = false
+	c.reconnectAttempts = 0
+	c.badDataAttempts = 0
 	attempt := c.connectAttempt
 	var connecting chan struct{}
 	if c.events != nil && c.events.onConnecting != nil {
@@ -1804,9 +1981,21 @@ func (c *Client) startConnecting() error {
 		})
 	}
 	c.mu.Unlock()
-	c.waitEvent(connecting)
 
-	return c.startReconnectingIf(func() bool { return c.connectAttempt == attempt })
+	connect := func() error {
+		c.waitEvent(connecting)
+		return c.startReconnectingIf(func() bool { return c.connectAttempt == attempt })
+	}
+	if len(c.config.Fallbacks) > 0 {
+		// A failure of the first transport says nothing yet.
+		if c.eventQueue.inDispatch() {
+			// Called from an event handler, which may wait for the connection.
+			connecting = nil
+		}
+		go func() { _ = connect() }()
+		return nil
+	}
+	return connect()
 }
 
 func (c *Client) resubscribe() {
@@ -1859,7 +2048,7 @@ func (c *Client) sendRefresh(generation int64) {
 	}
 	if err != nil {
 		if errors.Is(err, ErrUnauthorized) {
-			c.moveToDisconnectedIf(func() bool { return c.isRefreshCurrentLocked(generation) }, disconnectedUnauthorized, "unauthorized")
+			c.moveToDisconnectedIf(func() bool { return c.isRefreshCurrentLocked(generation) }, &disconnect{Code: disconnectedUnauthorized, Reason: "unauthorized"})
 			return
 		}
 		c.handleError(RefreshError{err})
@@ -1871,7 +2060,7 @@ func (c *Client) sendRefresh(generation int64) {
 	if token == "" {
 		// Like centrifuge-js: an empty token from GetToken during refresh means
 		// the client may not stay connected.
-		c.moveToDisconnectedIf(func() bool { return c.isRefreshCurrentLocked(generation) }, disconnectedUnauthorized, "unauthorized")
+		c.moveToDisconnectedIf(func() bool { return c.isRefreshCurrentLocked(generation) }, &disconnect{Code: disconnectedUnauthorized, Reason: "unauthorized"})
 		return
 	}
 	c.mu.Lock()
@@ -1912,7 +2101,7 @@ func (c *Client) sendRefresh(generation int64) {
 				defer c.mu.Unlock()
 				c.handleRefreshError(generation)
 			} else {
-				c.moveToDisconnectedIf(func() bool { return c.isRefreshCurrentLocked(generation) }, r.Error.Code, r.Error.Message)
+				c.moveToDisconnectedIf(func() bool { return c.isRefreshCurrentLocked(generation) }, &disconnect{Code: r.Error.Code, Reason: r.Error.Message})
 			}
 			return
 		}
@@ -2554,6 +2743,10 @@ func (c *Client) sendOn(t transport, cmd *protocol.Command) error {
 		c.traceOutCmd(cmd)
 	}
 	err := t.Write(cmd, c.config.WriteTimeout)
+	if errors.Is(err, errTransportClosed) {
+		// The reader handles the reason, which may be to stop.
+		return ErrClientDisconnected
+	}
 	if err != nil {
 		go c.handleTransportDisconnect(t, &disconnect{Code: connectingTransportClosed, Reason: "write error", Reconnect: true})
 		return ErrClientDisconnected
@@ -2681,6 +2874,19 @@ type disconnect struct {
 	Code      uint32
 	Reason    string
 	Reconnect bool
+	// Err is the cause, if known. It's reported when it ends an attempt to
+	// connect: the client then stays in connecting, without another event.
+	Err error
+	// BadData is set, with Err, for data that isn't the protocol: Err is then
+	// reported on an established connection too.
+	BadData bool
+}
+
+// badData is the end of a connection that brought data that isn't the protocol. It
+// is almost always a proxy or a login page of a network in the way, which goes
+// away: reconnect. Skipping the data could lose a message without anyone knowing.
+func badData(reason string, err error) *disconnect {
+	return &disconnect{Code: connectingTransportClosed, Reason: reason, Reconnect: true, Err: err, BadData: true}
 }
 
 type serverSub struct {

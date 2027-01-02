@@ -863,9 +863,9 @@ func TestRemoveSubscriptionKeepsNewerSubscriptionToSameChannel(t *testing.T) {
 
 // A reply without the result its callback reads, which only a non-conforming
 // server or proxy sends, panicked the reader goroutine and exited the process.
-// It must end the connection like a frame that can't be decoded, and fail the
-// call.
-func TestMalformedReplyDisconnectsWithBadProtocol(t *testing.T) {
+// It must end the connection like a frame that can't be decoded, fail the call
+// and reconnect.
+func TestMalformedReplyReconnects(t *testing.T) {
 	getToken := func(ConnectionTokenEvent) (string, error) { return "token", nil }
 	call := func(fn func() error) chan error {
 		errCh := make(chan error, 1)
@@ -901,6 +901,8 @@ func TestMalformedReplyDisconnectsWithBadProtocol(t *testing.T) {
 				s.ConnectResult = &protocol.ConnectResult{Client: "c", Ping: 25, Expires: true, Ttl: 1}
 			},
 			matches: func(cmd *protocol.Command) bool { return cmd.Refresh != nil },
+			// Sent by the client itself when the ttl ends.
+			act: func(*Client) chan error { return nil },
 		},
 		{
 			name: "sub_refresh",
@@ -953,23 +955,16 @@ func TestMalformedReplyDisconnectsWithBadProtocol(t *testing.T) {
 			if tt.setup != nil {
 				tt.setup(s)
 			}
+			var once atomic.Bool
 			s.OnCommand = func(cmd *protocol.Command) *protocol.Reply {
-				if tt.matches(cmd) {
+				if tt.matches(cmd) && once.CompareAndSwap(false, true) {
 					return &protocol.Reply{Id: cmd.Id}
 				}
 				return nil
 			}
 			client := NewProtobufClient(s.URL(), tt.config)
 			defer client.Close()
-			disconnected := make(chan DisconnectedEvent, 4)
-			client.OnDisconnected(func(e DisconnectedEvent) { disconnected <- e })
-			connected := make(chan struct{}, 1)
-			client.OnConnected(func(ConnectedEvent) {
-				select {
-				case connected <- struct{}{}:
-				default:
-				}
-			})
+			connected, checkReconnected := expectReconnect(t, client, tt.act != nil)
 
 			_ = client.Connect()
 			var callErr chan error
@@ -977,9 +972,7 @@ func TestMalformedReplyDisconnectsWithBadProtocol(t *testing.T) {
 				waitCh(t, connected, "connected")
 				callErr = tt.act(client)
 			}
-			if e := waitCh(t, disconnected, "disconnect"); e.Code != disconnectBadProtocol {
-				t.Fatalf("expected disconnect code %d, got %d (%s)", disconnectBadProtocol, e.Code, e.Reason)
-			}
+			checkReconnected()
 			if callErr != nil {
 				if err := waitCh(t, callErr, "call result"); !errors.Is(err, ErrClientDisconnected) {
 					t.Fatalf("expected ErrClientDisconnected, got %v", err)
@@ -987,6 +980,170 @@ func TestMalformedReplyDisconnectsWithBadProtocol(t *testing.T) {
 			}
 		})
 	}
+}
+
+// expectReconnect watches a client whose connection gets something it can't
+// understand: check, called after that, expects the client to connect again and
+// never to be disconnected. wasConnected says that it happens on an established
+// connection, which is reported as a closed transport.
+func expectReconnect(t *testing.T, client *Client, wasConnected bool) (connected chan struct{}, check func()) {
+	t.Helper()
+	connected = make(chan struct{}, 16)
+	connecting := make(chan ConnectingEvent, 16)
+	disconnected := make(chan DisconnectedEvent, 1)
+	client.OnConnected(func(ConnectedEvent) { connected <- struct{}{} })
+	client.OnConnecting(func(e ConnectingEvent) { connecting <- e })
+	client.OnDisconnected(func(e DisconnectedEvent) {
+		select {
+		case disconnected <- e:
+		default:
+		}
+	})
+	return connected, func() {
+		t.Helper()
+		select {
+		case <-connected:
+		case e := <-disconnected:
+			t.Fatalf("expected a reconnect, got disconnected with code %d (%s)", e.Code, e.Reason)
+		case <-time.After(5 * time.Second):
+			t.Fatal("timeout waiting for the reconnect")
+		}
+		if e := waitCh(t, connecting, "connecting"); e.Code != connectingConnectCalled {
+			t.Fatalf("expected connecting code %d, got %d (%s)", connectingConnectCalled, e.Code, e.Reason)
+		}
+		if wasConnected {
+			if e := waitCh(t, connecting, "connecting"); e.Code != connectingTransportClosed {
+				t.Fatalf("expected connecting code %d, got %d (%s)", connectingTransportClosed, e.Code, e.Reason)
+			}
+		}
+	}
+}
+
+// Data that can't be decoded, usually the login page of a public network, ended
+// the client permanently.
+func TestUndecodableDataReconnects(t *testing.T) {
+	const page = "<html>Please log in</html>"
+	t.Run("instead_of_connect_reply", func(t *testing.T) {
+		var once atomic.Bool
+		client := NewJsonClient(newJSONReplyServer(t, func(cmd *protocol.Command) string {
+			if once.CompareAndSwap(false, true) {
+				return page
+			}
+			return fmt.Sprintf(`{"id":%d,"connect":{"client":"c","ping":25}}`, cmd.Id)
+		}), Config{})
+		defer client.Close()
+		_, checkReconnected := expectReconnect(t, client, false)
+		_ = client.Connect()
+		checkReconnected()
+	})
+	t.Run("on_established_connection", func(t *testing.T) {
+		var once atomic.Bool
+		client := NewJsonClient(newJSONReplyServer(t, func(cmd *protocol.Command) string {
+			switch {
+			case cmd.Connect != nil:
+				return fmt.Sprintf(`{"id":%d,"connect":{"client":"c","ping":25}}`, cmd.Id)
+			case once.CompareAndSwap(false, true):
+				// What follows on the same connection must not be handled.
+				return page + "\n" + `{"push":{"message":{"data":{}}}}`
+			}
+			return fmt.Sprintf(`{"id":%d,"subscribe":{}}`, cmd.Id)
+		}), Config{})
+		defer client.Close()
+		messages := make(chan struct{}, 1)
+		client.OnMessage(func(MessageEvent) { messages <- struct{}{} })
+		connected, checkReconnected := expectReconnect(t, client, true)
+		_ = client.Connect()
+		waitCh(t, connected, "connected")
+		sub, err := client.NewSubscription("ch")
+		if err != nil {
+			t.Fatal(err)
+		}
+		subscribed := make(chan SubscribedEvent, 1)
+		sub.OnSubscribed(func(e SubscribedEvent) { subscribed <- e })
+		_ = sub.Subscribe()
+		checkReconnected()
+		waitCh(t, subscribed, "subscribed")
+		select {
+		case <-messages:
+			t.Fatal("a message after undecodable data was delivered")
+		default:
+		}
+	})
+}
+
+// Each attempt that gets something undecodable is reported: the client stays in
+// connecting, so nothing else tells the application why.
+func TestUndecodableConnectReplyIsReported(t *testing.T) {
+	for name, reply := range map[string]string{
+		"login_page": "<html>Please log in</html>",
+		"no_result":  `{"id":1}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			var once atomic.Bool
+			client := NewJsonClient(newJSONReplyServer(t, func(cmd *protocol.Command) string {
+				if once.CompareAndSwap(false, true) {
+					return reply
+				}
+				return fmt.Sprintf(`{"id":%d,"connect":{"client":"c","ping":25}}`, cmd.Id)
+			}), Config{})
+			defer client.Close()
+			errs := make(chan error, 16)
+			client.OnError(func(e ErrorEvent) { errs <- e.Error })
+			_, checkReconnected := expectReconnect(t, client, false)
+			_ = client.Connect()
+			checkReconnected()
+			var transportErr TransportError
+			if err := waitCh(t, errs, "error"); !errors.As(err, &transportErr) {
+				t.Fatalf("expected TransportError, got %v", err)
+			}
+			select {
+			case err := <-errs:
+				t.Fatalf("one failed attempt reported twice: %v", err)
+			default:
+			}
+		})
+	}
+}
+
+// A call that gets a malformed reply fails at once, like all others when the
+// connection ends, not after the event handlers ran: a handler may need a lock
+// that the caller holds.
+func TestMalformedReplyFailsCallBeforeHandlers(t *testing.T) {
+	s := NewFakeServer(t)
+	s.OnCommand = func(cmd *protocol.Command) *protocol.Reply {
+		if cmd.Rpc != nil {
+			return &protocol.Reply{Id: cmd.Id}
+		}
+		return nil
+	}
+	client := NewProtobufClient(s.URL(), Config{})
+	defer client.Close()
+	connected := make(chan struct{}, 16)
+	client.OnConnected(func(ConnectedEvent) { connected <- struct{}{} })
+	callReturned := make(chan struct{})
+	client.OnConnecting(func(e ConnectingEvent) {
+		if e.Code == connectingTransportClosed {
+			<-callReturned
+		}
+	})
+	_ = client.Connect()
+	waitCh(t, connected, "connected")
+
+	result := make(chan error, 1)
+	go func() {
+		_, err := client.RPC(context.Background(), "method", nil)
+		result <- err
+	}()
+	select {
+	case err := <-result:
+		if !errors.Is(err, ErrClientDisconnected) {
+			t.Errorf("expected ErrClientDisconnected, got %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Error("the call waits for the event handler")
+	}
+	close(callReturned)
+	waitCh(t, connected, "connected again")
 }
 
 // newJSONReplyServer starts a WebSocket server speaking the JSON protocol that
@@ -1024,10 +1181,160 @@ func newJSONReplyServer(t *testing.T, reply func(cmd *protocol.Command) string) 
 	return "ws" + strings.TrimPrefix(srv.URL, "http")
 }
 
+// A faulty server can send undecodable data after every connect: the delay must
+// grow, though each connect succeeds, and each time is reported. With a
+// subscription the client writes while the transport closes itself, and the failed
+// write must not hide the reason.
+func TestUndecodableDataAfterEveryConnect(t *testing.T) {
+	const result = `{"id":%d,"connect":{"client":"c","ping":25,"session":"s","node":"n"}}` + "\n<html>\n"
+	websocket := newJSONReplyServer(t, func(cmd *protocol.Command) string {
+		return fmt.Sprintf(result, cmd.Id)
+	})
+	stream := newFakeStreamServer(t)
+	stream.onStream = func(w http.ResponseWriter, _ *http.Request) bool {
+		_, _ = fmt.Fprintf(w, result, 1)
+		return true
+	}
+	for name, url := range map[string]string{"websocket": websocket, "http_stream": stream.streamURL()} {
+		for _, subs := range []int{0, 1} {
+			t.Run(fmt.Sprintf("%s_%d_subs", name, subs), func(t *testing.T) {
+				client := NewJsonClient(url, Config{})
+				defer client.Close()
+				strategy := &recordedAttempts{attempts: make(chan int, 1000)}
+				client.reconnectStrategy = strategy
+				errs := make(chan error, 1000)
+				client.OnError(func(e ErrorEvent) { errs <- e.Error })
+				if subs > 0 {
+					sub, err := client.NewSubscription("ch")
+					if err != nil {
+						t.Fatal(err)
+					}
+					_ = sub.Subscribe()
+				}
+				_ = client.Connect()
+				for i := 1; i <= 8; i++ {
+					if n := waitCh(t, strategy.attempts, "reconnect"); n != i {
+						t.Fatalf("delay of attempt %d, expected %d", n, i)
+					}
+					var transportErr TransportError
+					if err := waitCh(t, errs, "error"); !errors.As(err, &transportErr) {
+						t.Fatalf("expected TransportError, got %v", err)
+					}
+				}
+				_ = client.Disconnect()
+				_ = client.Connect()
+				for n := range strategy.attempts {
+					if n == 1 {
+						break // The app's Connect starts from the minimum again.
+					}
+					if n > 100 {
+						t.Fatal("the delay didn't start again after Connect")
+					}
+				}
+			})
+		}
+	}
+}
+
+// OnError may take longer than the timeout of the connect: the failure is still
+// reported once.
+func TestFailedConnectReportedOnceWithSlowHandler(t *testing.T) {
+	for name, reply := range map[string]string{"undecodable": "<html>", "malformed": `{"id":1}`} {
+		t.Run(name, func(t *testing.T) {
+			var once atomic.Bool
+			client := NewJsonClient(newJSONReplyServer(t, func(cmd *protocol.Command) string {
+				if once.CompareAndSwap(false, true) {
+					return reply
+				}
+				return fmt.Sprintf(`{"id":%d,"connect":{"client":"c","ping":25}}`, cmd.Id)
+			}), Config{ReadTimeout: 50 * time.Millisecond})
+			defer client.Close()
+			var errs atomic.Int32
+			client.OnError(func(ErrorEvent) {
+				errs.Add(1)
+				time.Sleep(150 * time.Millisecond)
+			})
+			connected := make(chan struct{}, 1)
+			client.OnConnected(func(ConnectedEvent) { connected <- struct{}{} })
+			_ = client.Connect()
+			waitCh(t, connected, "connected")
+			if n := errs.Load(); n != 1 {
+				t.Fatalf("%d errors reported, expected 1", n)
+			}
+		})
+	}
+}
+
+// The server closes with a code that means stop while the application sends: the
+// failed write must not turn it into a reconnect.
+func TestStopWhileWriting(t *testing.T) {
+	up := websocket.Upgrader{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := up.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_, _, _ = conn.ReadMessage()
+		_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"id":1,"connect":{"client":"c","ping":25}}`+"\n"+`{"push":{"message":{"data":1}}}`))
+		_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(3500, "stop"), time.Now().Add(time.Second))
+		_, _, _ = conn.ReadMessage()
+		_, _, _ = conn.ReadMessage()
+	}))
+	defer srv.Close()
+	client := NewJsonClient("ws"+strings.TrimPrefix(srv.URL, "http"), Config{MinReconnectDelay: time.Minute, MaxReconnectDelay: time.Minute})
+	defer client.Close()
+	client.OnMessage(func(MessageEvent) {
+		time.Sleep(50 * time.Millisecond) // The close has arrived by then.
+		sent := make(chan struct{})
+		go func() {
+			defer close(sent)
+			_ = client.Send(context.Background(), []byte("1"))
+		}()
+		<-sent
+		time.Sleep(20 * time.Millisecond)
+	})
+	disconnected := make(chan DisconnectedEvent, 4)
+	client.OnDisconnected(func(e DisconnectedEvent) { disconnected <- e })
+	_ = client.Connect()
+	if e := waitCh(t, disconnected, "disconnected"); e.Code != 3500 {
+		t.Fatalf("unexpected event %+v", e)
+	}
+}
+
+func TestBadDataDelayStartsAgain(t *testing.T) {
+	client := NewJsonClient("ws://localhost:1", Config{MaxReconnectDelay: time.Second})
+	defer client.Close()
+	bad := badData("decode error", errors.New("e"))
+	for i, step := range []struct {
+		d      *disconnect
+		lasted time.Duration
+		want   int
+	}{
+		{bad, 0, 0}, {bad, 0, 1}, {bad, 0, 2},
+		{&disconnect{Reconnect: true}, 0, 0}, {bad, 0, 0}, {bad, 0, 1},
+		{bad, 2 * time.Second, 0}, {bad, 0, 1},
+	} {
+		client.reconnectAttempts = 0
+		client.connectedAt = time.Now().Add(-step.lasted)
+		client.countBadDataLocked(step.d)
+		if n := client.reconnectAttempts; n != step.want {
+			t.Fatalf("step %d: %d attempts counted, expected %d", i, n, step.want)
+		}
+	}
+}
+
+type recordedAttempts struct{ attempts chan int }
+
+func (r *recordedAttempts) timeBeforeNextAttempt(attempt int) time.Duration {
+	r.attempts <- attempt
+	return time.Millisecond
+}
+
 // A null publication or server-side subscription in a JSON reply panicked the
 // reader goroutine: for a recovered publication in the connect reply even
 // without a server-side publication handler, since offsets advance without one.
-func TestJSONReplyWithNullElementsDisconnectsWithBadProtocol(t *testing.T) {
+func TestJSONReplyWithNullElementsReconnects(t *testing.T) {
 	connectReply := func(cmd *protocol.Command) string {
 		return fmt.Sprintf(`{"id":%d,"connect":{"client":"c","ping":25}}`, cmd.Id)
 	}
@@ -1076,26 +1383,26 @@ func TestJSONReplyWithNullElementsDisconnectsWithBadProtocol(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			client := NewJsonClient(newJSONReplyServer(t, tt.reply), Config{})
-			defer client.Close()
-			disconnected := make(chan DisconnectedEvent, 4)
-			client.OnDisconnected(func(e DisconnectedEvent) { disconnected <- e })
-			connected := make(chan struct{}, 1)
-			client.OnConnected(func(ConnectedEvent) {
-				select {
-				case connected <- struct{}{}:
-				default:
+			var once atomic.Bool
+			client := NewJsonClient(newJSONReplyServer(t, func(cmd *protocol.Command) string {
+				reply := tt.reply(cmd)
+				if strings.Contains(reply, "null") && !once.CompareAndSwap(false, true) {
+					if cmd.Connect != nil {
+						return connectReply(cmd)
+					}
+					return fmt.Sprintf(`{"id":%d,"subscribe":{}}`, cmd.Id)
 				}
-			})
+				return reply
+			}), Config{})
+			defer client.Close()
+			connected, checkReconnected := expectReconnect(t, client, tt.act != nil)
 
 			_ = client.Connect()
 			if tt.act != nil {
 				waitCh(t, connected, "connected")
 				tt.act(client)
 			}
-			if e := waitCh(t, disconnected, "disconnect"); e.Code != disconnectBadProtocol {
-				t.Fatalf("expected disconnect code %d, got %d (%s)", disconnectBadProtocol, e.Code, e.Reason)
-			}
+			checkReconnected()
 		})
 	}
 }
@@ -1291,30 +1598,46 @@ func TestSubscribeAfterUnsubscribeWithSubscribePending(t *testing.T) {
 	}
 }
 
-func TestServerUnsubscribeWithSubscribePendingCleansUp(t *testing.T) {
-	s := NewFakeServer(t)
-	subscribeReceived, releaseSubscribe := holdFirstSubscribe(t, s)
-	client := connectFakeClient(t, s, Config{})
-	sub, err := client.NewSubscription("news")
-	if err != nil {
-		t.Fatal(err)
-	}
-	unsubscribedCh := make(chan UnsubscribedEvent, 2)
-	sub.OnUnsubscribed(func(e UnsubscribedEvent) { unsubscribedCh <- e })
+// The server's unsubscribe can arrive when the application has already called
+// Unsubscribe and Subscribe: it's about the earlier subscription, and the last call
+// wins.
+func TestLateServerUnsubscribeIgnored(t *testing.T) {
+	for _, code := range []uint32{2000, 2500} {
+		t.Run(strconv.Itoa(int(code)), func(t *testing.T) {
+			s := NewFakeServer(t)
+			subscribeReceived, releaseSubscribe := holdFirstSubscribe(t, s)
+			client := connectFakeClient(t, s, Config{})
+			sub, err := client.NewSubscription("news")
+			if err != nil {
+				t.Fatal(err)
+			}
+			message := make(chan struct{}, 1)
+			client.OnMessage(func(MessageEvent) { message <- struct{}{} })
+			subscribed := make(chan struct{}, 2)
+			sub.OnSubscribed(func(SubscribedEvent) { subscribed <- struct{}{} })
+			sub.OnUnsubscribed(func(e UnsubscribedEvent) {
+				if e.Code != unsubscribedClientClosed {
+					t.Errorf("unexpected event %+v", e)
+				}
+			})
+			var subscribing atomic.Int32
+			sub.OnSubscribing(func(SubscribingEvent) { subscribing.Add(1) })
 
-	_ = sub.Subscribe()
-	waitCh(t, subscribeReceived, "subscribe command")
-	s.UnsubscribePush("news", 2000, "unsubscribed by server")
-	waitCh(t, unsubscribedCh, "unsubscribed")
-	releaseSubscribe()
-	time.Sleep(200 * time.Millisecond)
+			_ = sub.Subscribe()
+			waitCh(t, subscribeReceived, "subscribe command")
+			s.UnsubscribePush("news", code, "by server")
+			s.SendPush(&protocol.Push{Message: &protocol.Message{Data: []byte("1")}})
+			waitCh(t, message, "message after the unsubscribe")
+			releaseSubscribe()
+			waitCh(t, subscribed, "subscribed")
 
-	commands := subscriptionCommands(s, "news")
-	if len(commands) == 0 || commands[len(commands)-1] != "unsubscribe" {
-		t.Fatalf("the server applied the pending subscribe and received %v after it: it keeps a subscription the client doesn't track", commands)
-	}
-	if state := sub.State(); state != SubStateUnsubscribed {
-		t.Fatalf("expected unsubscribed, got %s", state)
+			if commands := subscriptionCommands(s, "news"); len(commands) != 1 {
+				t.Fatalf("the server received %v, expected one subscribe", commands)
+			}
+			if n := subscribing.Load(); n != 1 {
+				t.Fatalf("%d subscribing events, expected 1", n)
+			}
+		})
 	}
 }
 
@@ -1519,6 +1842,36 @@ func TestServerSideSubscriptionBesideUnsubscribedOwn(t *testing.T) {
 			s.UnsubscribePush("news", 2000, "by server")
 			expect("unsubscribed news")
 		})
+	}
+}
+
+// A subscribe that waits for a retry goes on waiting when the server's unsubscribe
+// of the earlier subscription arrives.
+func TestLateServerUnsubscribeKeepsRetryDelay(t *testing.T) {
+	s := NewFakeServer(t)
+	s.OnCommand = func(cmd *protocol.Command) *protocol.Reply {
+		if cmd.Subscribe != nil {
+			return &protocol.Reply{Id: cmd.Id, Error: &protocol.Error{Code: 100, Message: "internal", Temporary: true}}
+		}
+		return nil
+	}
+	client := connectFakeClient(t, s, Config{})
+	message := make(chan struct{}, 1)
+	client.OnMessage(func(MessageEvent) { message <- struct{}{} })
+	sub, err := client.NewSubscription("news", SubscriptionConfig{MinResubscribeDelay: time.Minute, MaxResubscribeDelay: time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	failed := make(chan struct{}, 4)
+	sub.OnError(func(SubscriptionErrorEvent) { failed <- struct{}{} })
+	_ = sub.Subscribe()
+	waitCh(t, failed, "subscribe error")
+	s.UnsubscribePush("news", 2500, "by server")
+	s.SendPush(&protocol.Push{Message: &protocol.Message{Data: []byte("1")}})
+	waitCh(t, message, "message after the unsubscribe")
+	time.Sleep(50 * time.Millisecond)
+	if commands := subscriptionCommands(s, "news"); len(commands) != 1 {
+		t.Fatalf("the server received %v, expected one subscribe", commands)
 	}
 }
 
@@ -3025,3 +3378,13 @@ func TestClient_RequestCallbackNotInvokedTwiceOnTimeoutRace(t *testing.T) {
 		}
 	}
 }
+
+func (*failingWriteTransport) waitOpen() error              { return nil }
+func (*failingWriteTransport) reachedServer() bool          { return true }
+func (*failingWriteTransport) worksBothWays() bool          { return true }
+func (*failingWriteTransport) transportType() TransportType { return TransportWebsocket }
+
+func (noopTransport) waitOpen() error              { return nil }
+func (noopTransport) reachedServer() bool          { return true }
+func (noopTransport) worksBothWays() bool          { return true }
+func (noopTransport) transportType() TransportType { return TransportWebsocket }

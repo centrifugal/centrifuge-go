@@ -60,6 +60,8 @@ type ConnectedEvent struct {
 	ClientID string
 	Version  string
 	Data     []byte
+	// Transport in use.
+	Transport TransportType
 }
 
 // ConnectingEvent is a connecting event context passed to OnConnecting callback.
